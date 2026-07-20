@@ -1,7 +1,7 @@
 /// Dart mirror of the ArtNetEsp device config schema.
 ///
-/// Source of truth: the firmware's `docs/API_UX_DESIGN.md` (contract v1.0.0,
-/// firmware 2026.2.x) §6. Top-level read/write keys are `host`, `universe`,
+/// Source of truth: the firmware's `docs/API_UX_DESIGN.md` (contract v2.0.0,
+/// firmware 2026.2.x; the app stays compatible with 1.x) §6. Top-level read/write keys are `host`, `universe`,
 /// `hw`, `dmx`; `info`, `_needReboot` and (effectively) `configVersion` are
 /// output-only. WiFi is intentionally absent from the contract envelope.
 ///

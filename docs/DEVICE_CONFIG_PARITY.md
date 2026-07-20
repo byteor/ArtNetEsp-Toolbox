@@ -7,7 +7,8 @@ behavior) to the ArtNetEsp firmware's own web config SPA.
 
 - **Contract:** - the firmware's "[REST API & UI Design Contract](https://github.com/byteor/ArtNetEsp/blob/main/docs/API_UX_DESIGN.md)". **This document wins on
   conflict** with firmware source or this file.
-- **Pinned version:** contract **v1.0.0** (firmware 2026.2.x).
+- **Pinned version:** contract **v2.0.0** (firmware 2026.2.x). The app remains
+  compatible with 1.0.0 devices — see "Contract 2.0.0 migration notes" below.
 - **Client constant:** `kSupportedContractVersion` in
   [device_config_client.dart](../lib/features/device_config/data/device_config_client.dart).
   Keep it equal to the contract version this app targets.
@@ -101,3 +102,35 @@ The contract is **versioned with an append-only changelog** (`API_UX_DESIGN.md`
 A codegen approach (generating Dart from the firmware `web/src/types.ts`) was
 considered and rejected: the contract doc is the human-authoritative source, is
 already versioned, and the schema is small enough to mirror by hand.
+
+## Contract 2.0.0 migration notes (dual 1.x/2.0 compatibility)
+
+No version handshake exists; the app adapts by behavior:
+
+- **Write-only password (§1).** `GET /config` returns `hw.authPass` as `""` on
+  2.0; on `POST`, empty means "keep the stored password". The app never displays
+  the fetched value (`_PasswordField` starts blank, keyed on
+  `DeviceConfigState.savedGeneration`) and on save round-trips the fetched value
+  verbatim unless the user typed a new one (`setAuthPassInput`). This is safe on
+  1.x too (re-sends the real password, the historical behavior) and is why the
+  app never sends a literal empty string as a *new* password. "Remove password"
+  = turning `hw.authEnabled` off. A newly typed password is adopted as the
+  working Basic-auth credentials immediately, since it can't be read back.
+- **413 Payload Too Large (§2).** `POST /config` maps 413 → "Config update too
+  large to save."; the 1.x form (500 + body containing "too large") is kept as
+  a fallback. Saves stay per-section to remain under the device buffer cap.
+- **GPIO sanitization (§3).** The device may silently force an invalid
+  `dmx[].pin` entry to `DISABLED` or keep the previous `hw.ledPin`/`buttonPin`.
+  The app already re-reads after every save and renders the returned values; it
+  additionally appends "(device adjusted some values)" to the save toast when
+  the re-read differs from the posted payload (ignoring `hw.authPass`), and
+  warns inline before saving via `domain/gpio_rules.dart` (ESP8266: 0–5,
+  12–16; ESP32 family: 0–48; only pin-driving types are checked).
+- **Host-header validation (§4).** The app addresses devices by IP, so requests
+  pass automatically; a 403 maps to a distinct "Device rejected the request
+  host" error in `device_config_client.dart`.
+- **`info.dmx_dropped_writes` (§5).** Optional; parsed as
+  `DeviceRuntimeInfo.droppedWrites` (`int?`, null = not reported) and shown in
+  the config-screen header as "DMX drops: N" only when present.
+- **Compact JSON (§6).** All parsing is structural; the only substring match on
+  a response body is the deliberate 1.x "too large" fallback above.
