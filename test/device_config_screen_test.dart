@@ -277,6 +277,32 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets(
+      'a typed-but-unsaved password survives toggling auth off then on',
+      (tester) async {
+    _useTallSurface(tester);
+    final fake = _FakeClient(_config(authEnabled: true, authPass: 'stored-pw'));
+    await _pumpLoaded(tester, fake);
+    await _openAdvanced(tester);
+
+    await tester.enterText(
+        find.widgetWithText(TextField, 'Password'), 'pending-pw');
+    await tester.pump();
+
+    // Off, then back on: the Password field is removed from the tree and a
+    // brand-new instance is added, forcing a real remount.
+    await tester.tap(find.text('Require HTTP authentication for changes'));
+    await tester.pump();
+    await tester.tap(find.text('Require HTTP authentication for changes'));
+    await tester.pump();
+
+    final field =
+        tester.widget<TextField>(find.widgetWithText(TextField, 'Password'));
+    expect(field.controller!.text, 'pending-pw'); // pending change stays visible
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('saving without touching the password round-trips the fetched value',
       (tester) async {
     _useTallSurface(tester);
