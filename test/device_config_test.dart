@@ -5,6 +5,7 @@ import 'package:artnet_app/features/device_config/data/device_config_client.dart
 import 'package:artnet_app/features/device_config/data/device_config_providers.dart';
 import 'package:artnet_app/features/device_config/data/device_credentials_store.dart';
 import 'package:artnet_app/features/device_config/domain/device_config_model.dart';
+import 'package:artnet_app/features/device_config/domain/gpio_rules.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -51,6 +52,26 @@ Future<void> _until(bool Function() cond,
 }
 
 void main() {
+  group('GPIO pin rules (2.0 §3)', () {
+    test('ESP8266 allows 0–5 and 12–16, rejects flash pins 6–11 and >16', () {
+      expect(isValidGpioPin('ESP8266', 0), isTrue);
+      expect(isValidGpioPin('ESP8266', 5), isTrue);
+      expect(isValidGpioPin('ESP8266', 12), isTrue);
+      expect(isValidGpioPin('ESP8266', 16), isTrue);
+      expect(isValidGpioPin('ESP8266', 6), isFalse);
+      expect(isValidGpioPin('ESP8266', 11), isFalse);
+      expect(isValidGpioPin('ESP8266', 17), isFalse);
+    });
+
+    test('ESP32 family allows 0–48, rejects >48 and negatives', () {
+      expect(isValidGpioPin('ESP32', 0), isTrue);
+      expect(isValidGpioPin('ESP32', 48), isTrue);
+      expect(isValidGpioPin('ESP32-S3', 49), isFalse);
+      expect(isValidGpioPin('ESP32', -1), isFalse);
+      expect(isValidGpioPin('', 48), isTrue); // unknown chip → permissive ESP32 rules
+    });
+  });
+
   group('DmxType wire mapping (§6.4)', () {
     test('canonical, RELAY alias, and unknown → disabled', () {
       expect(DmxType.fromWire('DIMMER'), DmxType.dimmer);

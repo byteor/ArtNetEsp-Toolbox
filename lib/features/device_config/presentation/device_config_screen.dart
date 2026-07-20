@@ -6,6 +6,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../data/device_config_providers.dart';
 import '../data/device_credentials_store.dart';
 import '../domain/device_config_model.dart';
+import '../domain/gpio_rules.dart';
 
 /// Opens the full-screen device-configuration modal for [host]:[port].
 Future<void> showDeviceConfigScreen(
@@ -460,6 +461,7 @@ class _DevicesSection extends ConsumerWidget {
             key: ValueKey('dmx-$i'),
             index: i,
             device: d.dmx[i],
+            chip: d.info.chip,
             onChanged: (dev) => ctrl.setDevice(i, dev),
             onRemove: () => ctrl.removeDevice(i),
           ),
@@ -486,12 +488,14 @@ class _DeviceCard extends StatelessWidget {
     super.key,
     required this.index,
     required this.device,
+    required this.chip,
     required this.onChanged,
     required this.onRemove,
   });
 
   final int index;
   final DmxDevice device;
+  final String chip;
   final ValueChanged<DmxDevice> onChanged;
   final VoidCallback onRemove;
 
@@ -560,6 +564,20 @@ class _DeviceCard extends StatelessWidget {
                 min: 0,
                 onChanged: (v) => onChanged(device.copyWith(pin: v)),
               ),
+              // Contract 2.0 §3: the firmware forces entries with an invalid
+              // pin to DISABLED without an error — warn before saving.
+              if (!isValidGpioPin(chip, device.pin))
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    'GPIO ${device.pin} is not usable on $chip — the device '
+                    'will disable this entry on save.',
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.error,
+                      fontSize: 12,
+                    ),
+                  ),
+                ),
             ],
             if (t.showsLevel) ...[
               const SizedBox(height: 12),
@@ -704,6 +722,12 @@ class _SystemSection extends ConsumerWidget {
               min: 0,
               onChanged: (v) => ctrl.setHardware(hw.copyWith(ledPin: v)),
             ),
+            if (!isValidGpioPin(d.info.chip, hw.ledPin))
+              Text(
+                'GPIO ${hw.ledPin} is not usable on ${d.info.chip} — the '
+                'device will keep the previous value.',
+                style: TextStyle(color: scheme.error, fontSize: 12),
+              ),
             const SizedBox(height: 12),
             _IntField(
               label: 'Button pin',
@@ -711,6 +735,12 @@ class _SystemSection extends ConsumerWidget {
               min: 0,
               onChanged: (v) => ctrl.setHardware(hw.copyWith(buttonPin: v)),
             ),
+            if (!isValidGpioPin(d.info.chip, hw.buttonPin))
+              Text(
+                'GPIO ${hw.buttonPin} is not usable on ${d.info.chip} — the '
+                'device will keep the previous value.',
+                style: TextStyle(color: scheme.error, fontSize: 12),
+              ),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('WiFi power saving (higher latency)'),

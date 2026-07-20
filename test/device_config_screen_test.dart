@@ -306,4 +306,32 @@ void main() {
 
     await tester.pumpWidget(const SizedBox());
   });
+
+  testWidgets('an invalid pin for the chip shows an inline warning (2.0 §3)',
+      (tester) async {
+    // ESP8266: GPIO 6 is a flash pin — the device would disable this entry.
+    final cfg = DeviceFullConfig.fromJson({
+      'host': 'OLD',
+      'universe': 0,
+      'hw': {'freq': 600},
+      'dmx': [
+        {'channel': 1, 'type': 'BINARY', 'pin': 6, 'level': 'HIGH'},
+      ],
+      'info': {
+        'id': 'x',
+        'chip': 'ESP8266',
+        'version': '2026.2.0',
+        'max_dmx_devices': 4,
+      },
+    });
+    await _pumpLoaded(tester, _FakeClient(cfg));
+
+    await tester.tap(find.byType(Tab).at(1)); // Devices
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+
+    expect(find.textContaining('not usable on ESP8266'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox());
+  });
 }
