@@ -39,6 +39,7 @@ class DeviceConfigState {
   final DeviceCredentials? creds;
   final int toastSeq; // bumped each toast so the UI shows it once
   final String toastMessage;
+
   /// Bumped on every successful load/save (not on status polls). The password
   /// field is keyed off this so it re-mounts blank after each baseline change.
   final int savedGeneration;
@@ -210,6 +211,8 @@ class DeviceConfigController extends Notifier<DeviceConfigState> {
       };
       final adjusted = jsonEncode(_comparable(payload)) !=
           jsonEncode(_comparable(freshSection));
+      final base = fresh.needReboot ? 'Saved — reboot required' : 'Saved';
+      final message = adjusted ? '$base (device adjusted some values)' : base;
       final mergedDraft = draft.copyWith(
         host: section == ConfigSection.general ? fresh.host : draft.host,
         universe:
@@ -226,10 +229,7 @@ class DeviceConfigController extends Notifier<DeviceConfigState> {
         draft: mergedDraft,
         creds: adopted ?? state.creds,
         toastSeq: state.toastSeq + 1,
-        toastMessage: () {
-          final base = fresh.needReboot ? 'Saved — reboot required' : 'Saved';
-          return adjusted ? '$base (device adjusted some values)' : base;
-        }(),
+        toastMessage: message,
         savedGeneration: state.savedGeneration + 1,
       );
     } on DeviceAuthException {

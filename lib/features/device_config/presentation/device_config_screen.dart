@@ -764,10 +764,16 @@ class _SystemSection extends ConsumerWidget {
               ),
               const SizedBox(height: 12),
               // Contract 2.0 §1: the stored password is write-only; this field
-              // is keyed on savedGeneration so it re-mounts blank after every
-              // load/save instead of echoing any model value.
+              // is keyed on savedGeneration so it re-mounts after every
+              // load/save instead of echoing the fetched model value. A
+              // pending user-typed replacement isn't secret (they just typed
+              // it), so it's re-seeded on remount — only the fetched password
+              // is never shown.
               _PasswordField(
                 key: ValueKey('authPass-${state.savedGeneration}'),
+                pending: hw.authPass == state.saved!.hw.authPass
+                    ? ''
+                    : hw.authPass,
                 onChanged: ctrl.setAuthPassInput,
               ),
               const SizedBox(height: 4),
@@ -1025,13 +1031,21 @@ class _StrFieldState extends State<_StrField> {
 }
 
 /// Device auth password input (contract 2.0 §1). Unlike [_StrField] it never
-/// displays a model value: the device can't return the real password, so the
-/// field always starts blank ("unchanged"). Typing sends a replacement via
-/// [onChanged]; erasing back to empty reverts to "keep current". The parent
-/// re-keys it after each load/save so it clears itself.
+/// displays the fetched model value: the device can't return the real
+/// password, so a field with no pending change starts blank ("unchanged").
+/// A pending (user-typed, unsaved) replacement is re-shown on remount via
+/// [pending] — it isn't secret, the user just typed it. Typing sends a
+/// replacement via [onChanged]; erasing back to empty reverts to "keep
+/// current". The parent re-keys this widget after each load/save so it
+/// starts fresh from [pending].
 class _PasswordField extends StatefulWidget {
-  const _PasswordField({super.key, required this.onChanged});
+  const _PasswordField({
+    super.key,
+    required this.pending,
+    required this.onChanged,
+  });
 
+  final String pending;
   final ValueChanged<String> onChanged;
 
   @override
@@ -1039,7 +1053,9 @@ class _PasswordField extends StatefulWidget {
 }
 
 class _PasswordFieldState extends State<_PasswordField> {
-  final TextEditingController _c = TextEditingController();
+  late final TextEditingController _c = TextEditingController(
+    text: widget.pending,
+  );
 
   @override
   void dispose() {
@@ -1052,6 +1068,8 @@ class _PasswordFieldState extends State<_PasswordField> {
     return TextField(
       controller: _c,
       obscureText: true,
+      autocorrect: false,
+      enableSuggestions: false,
       onChanged: widget.onChanged,
       decoration: const InputDecoration(
         labelText: 'Password',

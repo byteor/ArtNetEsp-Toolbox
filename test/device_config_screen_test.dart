@@ -247,6 +247,36 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('a typed-but-unsaved password survives a tab switch visibly',
+      (tester) async {
+    _useTallSurface(tester);
+    final fake = _FakeClient(_config(authEnabled: true, authPass: 'stored-pw'));
+    await _pumpLoaded(tester, fake);
+    await _openAdvanced(tester);
+
+    await tester.enterText(
+        find.widgetWithText(TextField, 'Password'), 'pending-pw');
+    await tester.pump();
+
+    await tester.tap(find.byType(Tab).at(0)); // away to General
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+
+    // Back to System. Don't re-tap 'Advanced': TabBarView keeps every tab's
+    // page mounted (it isn't an IndexedStack, but it doesn't dispose
+    // off-screen pages either), so the Advanced tile is still expanded —
+    // a second tap would collapse it instead of opening it.
+    await tester.tap(find.byType(Tab).at(2)); // System
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+
+    final field =
+        tester.widget<TextField>(find.widgetWithText(TextField, 'Password'));
+    expect(field.controller!.text, 'pending-pw'); // pending change stays visible
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('saving without touching the password round-trips the fetched value',
       (tester) async {
     _useTallSurface(tester);
