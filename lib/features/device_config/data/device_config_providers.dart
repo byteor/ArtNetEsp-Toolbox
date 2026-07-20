@@ -184,10 +184,21 @@ class DeviceConfigController extends Notifier<DeviceConfigState> {
       ConfigSection.devices => draft.devicesPayload(),
       ConfigSection.system => draft.hwPayload(),
     };
+    final oldAuthPass = state.saved?.hw.authPass ?? '';
     state = state.copyWith(busy: true);
     try {
       final fresh = await _attemptWithAuth((creds) => _client
           .postConfigSection(target.host, target.port, payload, creds: creds));
+      // Contract 2.0 §1: a newly typed device password can never be read back,
+      // so adopt it as the working Basic-auth credentials right away.
+      DeviceCredentials? adopted;
+      if (section == ConfigSection.system &&
+          draft.hw.authEnabled &&
+          draft.hw.authPass.isNotEmpty &&
+          draft.hw.authPass != oldAuthPass) {
+        adopted = DeviceCredentials(draft.hw.authUser, draft.hw.authPass);
+        ref.read(deviceCredentialStoreProvider).remember(target.host, adopted);
+      }
       final mergedDraft = draft.copyWith(
         host: section == ConfigSection.general ? fresh.host : draft.host,
         universe:
@@ -202,6 +213,7 @@ class DeviceConfigController extends Notifier<DeviceConfigState> {
         busy: false,
         saved: fresh,
         draft: mergedDraft,
+        creds: adopted ?? state.creds,
         toastSeq: state.toastSeq + 1,
         toastMessage: fresh.needReboot ? 'Saved — reboot required' : 'Saved',
         savedGeneration: state.savedGeneration + 1,

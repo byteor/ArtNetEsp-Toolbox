@@ -401,6 +401,71 @@ void main() {
       await ctrl.saveSection(ConfigSection.general);
       expect(read().savedGeneration, 2); // save success
     });
+
+    test('a newly typed password is adopted as working creds (2.0 §1, scenario 3)',
+        () async {
+      final sample = _sampleConfig();
+      (sample['hw'] as Map<String, dynamic>)
+        ..['authEnabled'] = true
+        ..['authUser'] = 'admin'
+        ..['authPass'] = ''; // 2.0 GET redacts the password
+      final fake = _PasswordChangeClient(DeviceFullConfig.fromJson(sample),
+          user: 'admin', devicePass: 'old-pw');
+      final store = _FakeStore(
+          hosts: {target.host: const DeviceCredentials('admin', 'old-pw')});
+      final container = containerWith(fake, store);
+      final ctrl =
+          container.read(deviceConfigControllerProvider(target).notifier);
+      await _until(
+          () => container.read(deviceConfigControllerProvider(target)).hasData);
+      DeviceConfigState read() =>
+          container.read(deviceConfigControllerProvider(target));
+
+      ctrl.setAuthPassInput('new-pw');
+      await ctrl.saveSection(ConfigSection.system);
+
+      expect(read().needsAuth, isFalse);
+      expect(fake.devicePass, 'new-pw'); // the device stored the new password
+      expect(read().creds?.pass, 'new-pw'); // the client adopted it locally
+      expect(store.remembered[target.host]?.pass, 'new-pw'); // and remembered it
+
+      // The next mutating call must authenticate with the new password.
+      ctrl.setHardware(read().draft!.hw.copyWith(ledPin: 4));
+      await ctrl.saveSection(ConfigSection.system);
+      expect(read().needsAuth, isFalse);
+    });
+
+    test('saving hw without touching the password keeps it working (scenario 2)',
+        () async {
+      final sample = _sampleConfig();
+      (sample['hw'] as Map<String, dynamic>)
+        ..['authEnabled'] = true
+        ..['authUser'] = 'admin'
+        ..['authPass'] = '';
+      final fake = _PasswordChangeClient(DeviceFullConfig.fromJson(sample),
+          user: 'admin', devicePass: 'old-pw');
+      final store = _FakeStore(
+          hosts: {target.host: const DeviceCredentials('admin', 'old-pw')});
+      final container = containerWith(fake, store);
+      final ctrl =
+          container.read(deviceConfigControllerProvider(target).notifier);
+      await _until(
+          () => container.read(deviceConfigControllerProvider(target)).hasData);
+      DeviceConfigState read() =>
+          container.read(deviceConfigControllerProvider(target));
+
+      ctrl.setHardware(read().draft!.hw.copyWith(ledPin: 4));
+      await ctrl.saveSection(ConfigSection.system);
+
+      expect((fake.lastPayload?['hw'] as Map?)?['authPass'], ''); // "" = keep
+      expect(fake.devicePass, 'old-pw'); // preserved on the device
+      expect(read().creds?.pass, 'old-pw'); // unchanged locally
+
+      // A follow-up save still authenticates with the untouched password.
+      ctrl.setHardware(read().draft!.hw.copyWith(ledPin: 5));
+      await ctrl.saveSection(ConfigSection.system);
+      expect(read().needsAuth, isFalse);
+    });
   });
 
   group('SecureDeviceCredentialStore', () {
@@ -534,5 +599,49 @@ class _FakeClient extends DeviceConfigClient {
       needReboot: true, // simulate a change that requires reboot
     );
     return _config;
+  }
+}
+
+/// Simulates a contract-2.0 device with auth enabled: GET redacts
+/// `hw.authPass` to "", POST requires Basic creds matching [devicePass], an
+/// empty posted `authPass` means "keep", non-empty replaces the stored one.
+class _PasswordChangeClient extends DeviceConfigClient {
+  _PasswordChangeClient(this._config,
+      {required this.user, required this.devicePass});
+
+  DeviceFullConfig _config;
+  final String user;
+  String devicePass;
+  Map<String, dynamic>? lastPayload;
+
+  DeviceFullConfig get _redacted =>
+      _config.copyWith(hw: _config.hw.copyWith(authPass: ''));
+
+  @override
+  Future<DeviceFullConfig> getConfig(String host, int port,
+          {DeviceCredentials? creds}) async =>
+      _redacted;
+
+  @override
+  Future<DeviceStatus> getStatus(String host, int port,
+          {DeviceCredentials? creds}) async =>
+      DeviceStatus(info: _config.info, needReboot: _config.needReboot);
+
+  @override
+  Future<DeviceFullConfig> postConfigSection(
+      String host, int port, Map<String, dynamic> payload,
+      {DeviceCredentials? creds}) async {
+    if (creds == null || creds.user != user || creds.pass != devicePass) {
+      throw const DeviceAuthException();
+    }
+    lastPayload = payload;
+    final hw = payload['hw'];
+    if (hw is Map<String, dynamic>) {
+      final posted = hw['authPass'] as String? ?? '';
+      if (posted.isNotEmpty) devicePass = posted; // 2.0: "" = unchanged
+      _config = _config.copyWith(
+          hw: HardwareConfig.fromJson(hw).copyWith(authPass: devicePass));
+    }
+    return _redacted;
   }
 }
