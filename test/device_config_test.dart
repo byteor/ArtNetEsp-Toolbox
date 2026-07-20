@@ -356,6 +356,51 @@ void main() {
       expect(container.read(deviceConfigControllerProvider(target)).needsAuth,
           isFalse);
     });
+
+    test('password input: empty keeps the fetched value, typed replaces it (2.0 §1)',
+        () async {
+      final sample = _sampleConfig();
+      (sample['hw'] as Map<String, dynamic>)
+        ..['authEnabled'] = true
+        ..['authUser'] = 'admin'
+        ..['authPass'] = 'stored-pw'; // a 1.x device returns the real password
+      final fake = _FakeClient(DeviceFullConfig.fromJson(sample));
+      final container = containerWith(fake, _FakeStore());
+      final ctrl =
+          container.read(deviceConfigControllerProvider(target).notifier);
+      await _until(
+          () => container.read(deviceConfigControllerProvider(target)).hasData);
+      DeviceConfigState read() =>
+          container.read(deviceConfigControllerProvider(target));
+
+      ctrl.setAuthPassInput('');
+      expect(read().draft!.hw.authPass, 'stored-pw'); // round-trip, not cleared
+      expect(read().isDirty(ConfigSection.system), isFalse);
+
+      ctrl.setAuthPassInput('new-pw');
+      expect(read().draft!.hw.authPass, 'new-pw');
+      expect(read().isDirty(ConfigSection.system), isTrue);
+
+      ctrl.setAuthPassInput(''); // user erased their typing → back to "unchanged"
+      expect(read().draft!.hw.authPass, 'stored-pw');
+      expect(read().isDirty(ConfigSection.system), isFalse);
+    });
+
+    test('savedGeneration bumps on load and on save success', () async {
+      final fake = _FakeClient(DeviceFullConfig.fromJson(_sampleConfig()));
+      final container = containerWith(fake, _FakeStore());
+      final ctrl =
+          container.read(deviceConfigControllerProvider(target).notifier);
+      await _until(
+          () => container.read(deviceConfigControllerProvider(target)).hasData);
+      DeviceConfigState read() =>
+          container.read(deviceConfigControllerProvider(target));
+
+      expect(read().savedGeneration, 1); // initial load
+      ctrl.setHost('X');
+      await ctrl.saveSection(ConfigSection.general);
+      expect(read().savedGeneration, 2); // save success
+    });
   });
 
   group('SecureDeviceCredentialStore', () {

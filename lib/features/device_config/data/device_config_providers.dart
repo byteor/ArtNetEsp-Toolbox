@@ -27,6 +27,7 @@ class DeviceConfigState {
     this.creds,
     this.toastSeq = 0,
     this.toastMessage = '',
+    this.savedGeneration = 0,
   });
 
   final bool loading;
@@ -38,6 +39,9 @@ class DeviceConfigState {
   final DeviceCredentials? creds;
   final int toastSeq; // bumped each toast so the UI shows it once
   final String toastMessage;
+  /// Bumped on every successful load/save (not on status polls). The password
+  /// field is keyed off this so it re-mounts blank after each baseline change.
+  final int savedGeneration;
 
   bool get hasData => saved != null && draft != null;
   bool get needReboot => saved?.needReboot ?? false;
@@ -67,6 +71,7 @@ class DeviceConfigState {
     Object? creds = _keep,
     int? toastSeq,
     String? toastMessage,
+    int? savedGeneration,
   }) =>
       DeviceConfigState(
         loading: loading ?? this.loading,
@@ -79,6 +84,7 @@ class DeviceConfigState {
         creds: creds == _keep ? this.creds : creds as DeviceCredentials?,
         toastSeq: toastSeq ?? this.toastSeq,
         toastMessage: toastMessage ?? this.toastMessage,
+        savedGeneration: savedGeneration ?? this.savedGeneration,
       );
 }
 
@@ -113,7 +119,11 @@ class DeviceConfigController extends Notifier<DeviceConfigState> {
       final cfg =
           await _client.getConfig(target.host, target.port, creds: state.creds);
       state = state.copyWith(
-          loading: false, saved: cfg, draft: cfg, loadError: null);
+          loading: false,
+          saved: cfg,
+          draft: cfg,
+          loadError: null,
+          savedGeneration: state.savedGeneration + 1);
       _startPolling();
     } catch (e) {
       state = state.copyWith(loading: false, loadError: e.toString());
@@ -127,6 +137,18 @@ class DeviceConfigController extends Notifier<DeviceConfigState> {
   void setHost(String v) => _patch((d) => d.copyWith(host: v));
   void setUniverse(int v) => _patch((d) => d.copyWith(universe: v));
   void setHardware(HardwareConfig hw) => _patch((d) => d.copyWith(hw: hw));
+
+  /// Password field input (contract 2.0 §1). The fetched `hw.authPass` is never
+  /// shown to the user; empty input means "keep the current password", which is
+  /// implemented by round-tripping the fetched value verbatim — a 2.0 device
+  /// returns "" (redacted) and reads "" back as "unchanged"; a 1.x device
+  /// returns the real password and re-stores it identically. A non-empty input
+  /// replaces the password. Never substitute a placeholder here.
+  void setAuthPassInput(String v) {
+    final savedPass = state.saved?.hw.authPass ?? '';
+    _patch((d) =>
+        d.copyWith(hw: d.hw.copyWith(authPass: v.isEmpty ? savedPass : v)));
+  }
 
   void setDevice(int index, DmxDevice device) => _patch((d) {
         if (index < 0 || index >= d.dmx.length) return d;
@@ -182,6 +204,7 @@ class DeviceConfigController extends Notifier<DeviceConfigState> {
         draft: mergedDraft,
         toastSeq: state.toastSeq + 1,
         toastMessage: fresh.needReboot ? 'Saved — reboot required' : 'Saved',
+        savedGeneration: state.savedGeneration + 1,
       );
     } on DeviceAuthException {
       _failAuth();
