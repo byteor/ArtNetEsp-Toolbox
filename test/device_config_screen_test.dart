@@ -7,11 +7,22 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-DeviceFullConfig _config({String host = 'OLD', bool ota = false, int? droppedWrites}) =>
+DeviceFullConfig _config({
+  String host = 'OLD',
+  bool ota = false,
+  int? droppedWrites,
+  bool authEnabled = false,
+  String authPass = '',
+}) =>
     DeviceFullConfig.fromJson({
       'host': host,
       'universe': 0,
-      'hw': {'freq': 600},
+      'hw': {
+        'freq': 600,
+        'authEnabled': authEnabled,
+        'authUser': 'admin',
+        'authPass': authPass,
+      },
       'dmx': [
         {'channel': 1, 'type': 'BINARY', 'pin': 2, 'level': 'HIGH'},
       ],
@@ -90,6 +101,23 @@ Future<void> _pumpLoaded(
   );
   await tester.pump(); // flush load() microtasks
   await tester.pump(const Duration(milliseconds: 20));
+}
+
+/// Opens the System tab and expands the Advanced tile. Callers must first
+/// enlarge the test surface so all Advanced children fit on screen.
+Future<void> _openAdvanced(WidgetTester tester) async {
+  await tester.tap(find.byType(Tab).at(2)); // System
+  await tester.pump();
+  await tester.pump(const Duration(seconds: 1)); // finish the tab animation
+  await tester.tap(find.text('Advanced'));
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 300)); // expansion animation
+}
+
+void _useTallSurface(WidgetTester tester) {
+  tester.view.physicalSize = const Size(1200, 2800);
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(tester.view.reset);
 }
 
 void main() {
@@ -201,6 +229,81 @@ void main() {
       (tester) async {
     await _pumpLoaded(tester, _FakeClient(_config()));
     expect(find.textContaining('DMX drops'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('password field never shows the fetched hw.authPass (2.0 §1)',
+      (tester) async {
+    _useTallSurface(tester);
+    await _pumpLoaded(
+        tester, _FakeClient(_config(authEnabled: true, authPass: 'stored-pw')));
+    await _openAdvanced(tester);
+
+    final field =
+        tester.widget<TextField>(find.widgetWithText(TextField, 'Password'));
+    expect(field.controller!.text, isEmpty);
+    expect(find.text('stored-pw'), findsNothing);
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('saving without touching the password round-trips the fetched value',
+      (tester) async {
+    _useTallSurface(tester);
+    final fake = _FakeClient(_config(authEnabled: true, authPass: 'stored-pw'));
+    await _pumpLoaded(tester, fake);
+    await _openAdvanced(tester);
+
+    await tester.enterText(
+        find.widgetWithText(TextField, 'Status LED pin'), '4');
+    await tester.pump();
+    await tester.tap(find.widgetWithText(FilledButton, 'Save advanced'));
+    await tester.pump();
+    await tester.pump();
+
+    final hw = fake.lastPayload?['hw'] as Map<String, dynamic>?;
+    expect(hw?['ledPin'], 4);
+    // 1.x: harmless re-send of the real password; 2.0: "" = "unchanged".
+    expect(hw?['authPass'], 'stored-pw');
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('typing a new password sends it in the hw payload', (tester) async {
+    _useTallSurface(tester);
+    final fake = _FakeClient(_config(authEnabled: true, authPass: 'stored-pw'));
+    await _pumpLoaded(tester, fake);
+    await _openAdvanced(tester);
+
+    await tester.enterText(
+        find.widgetWithText(TextField, 'Password'), 'brand-new');
+    await tester.pump();
+    await tester.tap(find.widgetWithText(FilledButton, 'Save advanced'));
+    await tester.pump();
+    await tester.pump();
+
+    expect((fake.lastPayload?['hw'] as Map?)?['authPass'], 'brand-new');
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('turning auth off is the "remove password" path (2.0 §1)',
+      (tester) async {
+    _useTallSurface(tester);
+    final fake = _FakeClient(_config(authEnabled: true, authPass: 'stored-pw'));
+    await _pumpLoaded(tester, fake);
+    await _openAdvanced(tester);
+
+    await tester
+        .tap(find.text('Require HTTP authentication for changes'));
+    await tester.pump();
+    expect(find.widgetWithText(TextField, 'Password'), findsNothing);
+
+    await tester.tap(find.widgetWithText(FilledButton, 'Save advanced'));
+    await tester.pump();
+    await tester.pump();
+    expect((fake.lastPayload?['hw'] as Map?)?['authEnabled'], false);
+
     await tester.pumpWidget(const SizedBox());
   });
 }

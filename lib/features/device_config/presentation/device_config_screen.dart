@@ -733,16 +733,18 @@ class _SystemSection extends ConsumerWidget {
                 onChanged: (v) => ctrl.setHardware(hw.copyWith(authUser: v)),
               ),
               const SizedBox(height: 12),
-              _StrField(
-                label: 'Password',
-                value: hw.authPass,
-                obscure: true,
-                onChanged: (v) => ctrl.setHardware(hw.copyWith(authPass: v)),
+              // Contract 2.0 §1: the stored password is write-only; this field
+              // is keyed on savedGeneration so it re-mounts blank after every
+              // load/save instead of echoing any model value.
+              _PasswordField(
+                key: ValueKey('authPass-${state.savedGeneration}'),
+                onChanged: ctrl.setAuthPassInput,
               ),
               const SizedBox(height: 4),
               Text(
-                'After enabling auth and saving, the device will ask for these '
-                'credentials on the next change/reboot/reset.',
+                'Leave the password blank to keep the current one. To stop '
+                'requiring a password, turn the switch above off. The device '
+                'asks for these credentials on the next change/reboot/reset.',
                 style: Theme.of(context).textTheme.bodySmall,
               ),
             ],
@@ -943,7 +945,6 @@ class _StrField extends StatefulWidget {
     this.helper,
     required this.value,
     this.maxLength,
-    this.obscure = false,
     required this.onChanged,
   });
 
@@ -951,7 +952,6 @@ class _StrField extends StatefulWidget {
   final String? helper;
   final String value;
   final int? maxLength;
-  final bool obscure;
   final ValueChanged<String> onChanged;
 
   @override
@@ -982,13 +982,52 @@ class _StrFieldState extends State<_StrField> {
     return TextField(
       controller: _c,
       focusNode: _focus,
-      obscureText: widget.obscure,
       maxLength: widget.maxLength,
       onChanged: widget.onChanged,
       decoration: InputDecoration(
         labelText: widget.label,
         helperText: widget.helper,
         border: const OutlineInputBorder(),
+        isDense: true,
+      ),
+    );
+  }
+}
+
+/// Device auth password input (contract 2.0 §1). Unlike [_StrField] it never
+/// displays a model value: the device can't return the real password, so the
+/// field always starts blank ("unchanged"). Typing sends a replacement via
+/// [onChanged]; erasing back to empty reverts to "keep current". The parent
+/// re-keys it after each load/save so it clears itself.
+class _PasswordField extends StatefulWidget {
+  const _PasswordField({super.key, required this.onChanged});
+
+  final ValueChanged<String> onChanged;
+
+  @override
+  State<_PasswordField> createState() => _PasswordFieldState();
+}
+
+class _PasswordFieldState extends State<_PasswordField> {
+  final TextEditingController _c = TextEditingController();
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TextField(
+      controller: _c,
+      obscureText: true,
+      onChanged: widget.onChanged,
+      decoration: const InputDecoration(
+        labelText: 'Password',
+        hintText: 'unchanged',
+        helperText: 'Leave blank to keep the current password.',
+        border: OutlineInputBorder(),
         isDense: true,
       ),
     );
