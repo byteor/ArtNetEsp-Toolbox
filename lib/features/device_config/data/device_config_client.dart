@@ -4,9 +4,11 @@ import 'dart:io';
 
 import '../domain/device_config_model.dart';
 
-/// Firmware API contract version this client targets. When the firmware bumps
-/// its contract, follow the sync procedure in docs/DEVICE_CONFIG_PARITY.md.
-const String kSupportedContractVersion = '1.0.0';
+/// Newest firmware API contract version this client targets. The client stays
+/// compatible with 1.0.0 devices too — there is no version handshake; all
+/// 1.x/2.0 differences are handled by behavior (write-only password, 413/500
+/// too-large, optional info fields). Sync procedure: docs/DEVICE_CONFIG_PARITY.md.
+const String kSupportedContractVersion = '2.0.0';
 
 /// HTTP Basic credentials for devices with `hw.authEnabled` (§5.2).
 class DeviceCredentials {
@@ -115,6 +117,12 @@ class DeviceConfigClient {
         await resp.drain<void>();
         throw const DeviceAuthException();
       }
+      if (resp.statusCode == 403) {
+        // Contract 2.0 §4: Host-header validation (DNS-rebinding hardening).
+        await resp.drain<void>();
+        throw const DeviceConfigException(
+            'Device rejected the request host — use the device IP or <name>.local.');
+      }
       if (resp.statusCode != 200) {
         await resp.drain<void>();
         throw DeviceConfigException('HTTP ${resp.statusCode} from $path');
@@ -158,7 +166,12 @@ class DeviceConfigClient {
       final respBody =
           await resp.transform(utf8.decoder).join().timeout(timeout);
       if (code == 401) throw const DeviceAuthException();
-      if (code == 500 && respBody.contains('too large')) {
+      if (code == 403) {
+        throw const DeviceConfigException(
+            'Device rejected the request host — use the device IP or <name>.local.');
+      }
+      // 413 since contract 2.0; 500 + "too large" body on 1.x firmware.
+      if (code == 413 || (code == 500 && respBody.contains('too large'))) {
         throw const DeviceConfigException('Config update too large to save.');
       }
       if (code != expect) {

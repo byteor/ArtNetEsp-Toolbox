@@ -168,6 +168,39 @@ void main() {
             (e) => e.message, 'message', contains('too large'))),
       );
     });
+
+    test('413 (contract 2.0) surfaces the too-large message', () async {
+      await start((req) async {
+        req.response.statusCode = 413;
+        req.response.write('{"error":"update too large"}');
+        await req.response.close();
+      });
+      final client = DeviceConfigClient();
+      expect(
+        () => client.postConfigSection(host, port, {'universe': 1}),
+        throwsA(isA<DeviceConfigException>().having(
+            (e) => e.message, 'message', contains('too large'))),
+      );
+    });
+
+    test('403 unrecognized-Host is a distinct error on GET and POST', () async {
+      await start((req) async {
+        req.response.statusCode = 403;
+        req.response.write('Forbidden: unrecognized Host header');
+        await req.response.close();
+      });
+      final client = DeviceConfigClient();
+      await expectLater(
+        () => client.getConfig(host, port),
+        throwsA(isA<DeviceConfigException>().having((e) => e.message,
+            'message', contains('rejected the request host'))),
+      );
+      await expectLater(
+        () => client.postConfigSection(host, port, {'universe': 1}),
+        throwsA(isA<DeviceConfigException>().having((e) => e.message,
+            'message', contains('rejected the request host'))),
+      );
+    });
   });
 
   group('DeviceConfigController', () {
