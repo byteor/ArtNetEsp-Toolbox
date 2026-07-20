@@ -102,6 +102,14 @@ void main() {
       expect(cfg.hw.authEnabled, isFalse);
       expect(cfg.needReboot, isFalse);
     });
+
+    test('dmx_dropped_writes parses when present, null when absent (2.0 §5)', () {
+      final present = DeviceRuntimeInfo.fromJson({'dmx_dropped_writes': 7});
+      expect(present.droppedWrites, 7);
+      // Absent on 1.x firmware and DMX-less boards → "not reported", not 0.
+      final absent = DeviceRuntimeInfo.fromJson({});
+      expect(absent.droppedWrites, isNull);
+    });
   });
 
   group('DeviceConfigClient (real loopback HttpServer)', () {

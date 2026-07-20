@@ -212,6 +212,7 @@ class DeviceRuntimeInfo {
     this.uptime = 0,
     this.freeHeap = 0,
     this.ota = false,
+    this.droppedWrites,
   });
 
   final String id;
@@ -224,6 +225,10 @@ class DeviceRuntimeInfo {
   final int uptime; // ms since boot
   final int freeHeap; // bytes
   final bool ota;
+  /// `dmx_dropped_writes` (contract 2.0 §5): DMX-port writes dropped on
+  /// internal lock timeout since boot. `null` = not reported (1.x firmware or
+  /// a board without a DMX port) — distinct from 0.
+  final int? droppedWrites;
 
   factory DeviceRuntimeInfo.fromJson(Map<String, dynamic> json) =>
       DeviceRuntimeInfo(
@@ -237,6 +242,9 @@ class DeviceRuntimeInfo {
         uptime: _asInt(json['uptime'], 0),
         freeHeap: _asInt(json['free_heap'], 0),
         ota: _asBool(json['ota'], false),
+        droppedWrites: json['dmx_dropped_writes'] is num
+            ? (json['dmx_dropped_writes'] as num).toInt()
+            : null,
       );
 }
 
