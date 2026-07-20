@@ -199,6 +199,17 @@ class DeviceConfigController extends Notifier<DeviceConfigState> {
         adopted = DeviceCredentials(draft.hw.authUser, draft.hw.authPass);
         ref.read(deviceCredentialStoreProvider).remember(target.host, adopted);
       }
+      // Contract 2.0 §3: the device may sanitize invalid GPIO pins without an
+      // error; compare what came back against what was posted so the user
+      // learns their input was adjusted. hw.authPass is excluded — a 2.0
+      // device always returns it redacted.
+      final freshSection = switch (section) {
+        ConfigSection.general => fresh.generalPayload(),
+        ConfigSection.devices => fresh.devicesPayload(),
+        ConfigSection.system => fresh.hwPayload(),
+      };
+      final adjusted = jsonEncode(_comparable(payload)) !=
+          jsonEncode(_comparable(freshSection));
       final mergedDraft = draft.copyWith(
         host: section == ConfigSection.general ? fresh.host : draft.host,
         universe:
@@ -215,7 +226,10 @@ class DeviceConfigController extends Notifier<DeviceConfigState> {
         draft: mergedDraft,
         creds: adopted ?? state.creds,
         toastSeq: state.toastSeq + 1,
-        toastMessage: fresh.needReboot ? 'Saved — reboot required' : 'Saved',
+        toastMessage: () {
+          final base = fresh.needReboot ? 'Saved — reboot required' : 'Saved';
+          return adjusted ? '$base (device adjusted some values)' : base;
+        }(),
         savedGeneration: state.savedGeneration + 1,
       );
     } on DeviceAuthException {
@@ -281,6 +295,17 @@ class DeviceConfigController extends Notifier<DeviceConfigState> {
       }
     }
     throw lastAuth;
+  }
+
+  /// Strips `hw.authPass` before comparing posted vs. re-read payloads: a 2.0
+  /// device always redacts it, so it can never be compared meaningfully.
+  static Map<String, dynamic> _comparable(Map<String, dynamic> payload) {
+    final hw = payload['hw'];
+    if (hw is! Map) return payload;
+    return {
+      ...payload,
+      'hw': Map<String, dynamic>.from(hw)..remove('authPass'),
+    };
   }
 
   static String _credsKey(DeviceCredentials? c) =>

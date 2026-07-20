@@ -466,6 +466,51 @@ void main() {
       await ctrl.saveSection(ConfigSection.system);
       expect(read().needsAuth, isFalse);
     });
+
+    test('GPIO sanitization by the device is surfaced after re-read (2.0 §3)',
+        () async {
+      final fake = _SanitizingClient(DeviceFullConfig.fromJson(_sampleConfig()));
+      final container = containerWith(fake, _FakeStore());
+      final ctrl =
+          container.read(deviceConfigControllerProvider(target).notifier);
+      await _until(
+          () => container.read(deviceConfigControllerProvider(target)).hasData);
+      DeviceConfigState read() =>
+          container.read(deviceConfigControllerProvider(target));
+
+      ctrl.setDevice(0, read().draft!.dmx[0].copyWith(pin: 99)); // invalid pin
+      await ctrl.saveSection(ConfigSection.devices);
+
+      final s = read();
+      expect(s.saved!.dmx[0].type, DmxType.disabled); // device truth is shown
+      expect(s.draft!.dmx[0].type, DmxType.disabled);
+      expect(s.toastMessage, contains('device adjusted'));
+    });
+
+    test('a password change does not report a false adjustment', () async {
+      // 2.0 re-reads always redact authPass, so the adjusted-check must ignore
+      // that key or every password change would look like a rejection.
+      final sample = _sampleConfig();
+      (sample['hw'] as Map<String, dynamic>)
+        ..['authEnabled'] = true
+        ..['authUser'] = 'admin'
+        ..['authPass'] = '';
+      final fake = _PasswordChangeClient(DeviceFullConfig.fromJson(sample),
+          user: 'admin', devicePass: 'old-pw');
+      final store = _FakeStore(
+          hosts: {target.host: const DeviceCredentials('admin', 'old-pw')});
+      final container = containerWith(fake, store);
+      final ctrl =
+          container.read(deviceConfigControllerProvider(target).notifier);
+      await _until(
+          () => container.read(deviceConfigControllerProvider(target)).hasData);
+      DeviceConfigState read() =>
+          container.read(deviceConfigControllerProvider(target));
+
+      ctrl.setAuthPassInput('typed-pw');
+      await ctrl.saveSection(ConfigSection.system);
+      expect(read().toastMessage, isNot(contains('adjusted')));
+    });
   });
 
   group('SecureDeviceCredentialStore', () {
@@ -643,5 +688,39 @@ class _PasswordChangeClient extends DeviceConfigClient {
           hw: HardwareConfig.fromJson(hw).copyWith(authPass: devicePass));
     }
     return _redacted;
+  }
+}
+
+/// Simulates contract-2.0 GPIO sanitization (§3): a posted dmx entry with
+/// pin > 48 comes back with type DISABLED; everything else applies as-is.
+class _SanitizingClient extends DeviceConfigClient {
+  _SanitizingClient(this._config);
+
+  DeviceFullConfig _config;
+
+  @override
+  Future<DeviceFullConfig> getConfig(String host, int port,
+          {DeviceCredentials? creds}) async =>
+      _config;
+
+  @override
+  Future<DeviceStatus> getStatus(String host, int port,
+          {DeviceCredentials? creds}) async =>
+      DeviceStatus(info: _config.info, needReboot: _config.needReboot);
+
+  @override
+  Future<DeviceFullConfig> postConfigSection(
+      String host, int port, Map<String, dynamic> payload,
+      {DeviceCredentials? creds}) async {
+    final dmx = payload['dmx'];
+    if (dmx is List) {
+      final applied = dmx
+          .whereType<Map>()
+          .map((e) => DmxDevice.fromJson(e.cast<String, dynamic>()))
+          .map((d) => d.pin > 48 ? d.copyWith(type: DmxType.disabled) : d)
+          .toList();
+      _config = _config.copyWith(dmx: applied);
+    }
+    return _config;
   }
 }
