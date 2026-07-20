@@ -7,7 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-DeviceFullConfig _config({String host = 'OLD', bool ota = false}) =>
+DeviceFullConfig _config({String host = 'OLD', bool ota = false, int? droppedWrites}) =>
     DeviceFullConfig.fromJson({
       'host': host,
       'universe': 0,
@@ -21,6 +21,7 @@ DeviceFullConfig _config({String host = 'OLD', bool ota = false}) =>
         'version': '2026.2.0',
         'max_dmx_devices': 8,
         'ota': ota,
+        if (droppedWrites case int v) 'dmx_dropped_writes': v,
       },
     });
 
@@ -186,6 +187,20 @@ void main() {
       findsOneWidget,
     );
 
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('header shows DMX drops when the device reports them (2.0 §5)',
+      (tester) async {
+    await _pumpLoaded(tester, _FakeClient(_config(droppedWrites: 7)));
+    expect(find.textContaining('DMX drops: 7'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('header hides DMX drops when absent (1.x / no DMX port)',
+      (tester) async {
+    await _pumpLoaded(tester, _FakeClient(_config()));
+    expect(find.textContaining('DMX drops'), findsNothing);
     await tester.pumpWidget(const SizedBox());
   });
 }

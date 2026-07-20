@@ -299,6 +299,8 @@ class _Header extends StatelessWidget {
       'Up ${_uptime(info.uptime)}',
       '${(info.freeHeap / 1024).round()} KB free',
       if (info.rssi != 0) '${info.rssi} dBm',
+      // Contract 2.0 §5: only shown when the device reports the counter.
+      if (info.droppedWrites != null) 'DMX drops: ${info.droppedWrites}',
     ];
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
