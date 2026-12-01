@@ -7,8 +7,8 @@ behavior) to the ArtNetEsp firmware's own web config SPA.
 
 - **Contract:** - the firmware's "[REST API & UI Design Contract](https://github.com/byteor/ArtNetEsp/blob/main/docs/API_UX_DESIGN.md)". **This document wins on
   conflict** with firmware source or this file.
-- **Pinned version:** contract **v2.0.0** (firmware 2026.2.x). The app remains
-  compatible with 1.0.0 devices — see "Contract 2.0.0 migration notes" below.
+- **Pinned version:** contract **v2.3.0**. The app remains compatible with
+  1.0.0 and 2.0.0 devices — see the migration notes below.
 - **Client constant:** `kSupportedContractVersion` in
   [device_config_client.dart](../lib/features/device_config/data/device_config_client.dart).
   Keep it equal to the contract version this app targets.
@@ -24,6 +24,9 @@ behavior) to the ArtNetEsp firmware's own web config SPA.
 | Schema model (envelope, `hw`, `dmx`, `DmxType`, `info`) | [domain/device_config_model.dart](../lib/features/device_config/domain/device_config_model.dart)               |
 | REST client (GET/POST, 202→re-GET, auth, errors)        | [data/device_config_client.dart](../lib/features/device_config/data/device_config_client.dart)                 |
 | State/draft/dirty/save controller                       | [data/device_config_providers.dart](../lib/features/device_config/data/device_config_providers.dart)           |
+| STRIP / DMX_EFFECT rules (type options, limits, pins, effect overrides) | [domain/device_rules.dart](../lib/features/device_config/domain/device_rules.dart) |
+| Default DMX preset codec + row validation               | [domain/dmx_preset.dart](../lib/features/device_config/domain/dmx_preset.dart)                                 |
+| Preset editor controller                                | [data/device_preset_providers.dart](../lib/features/device_config/data/device_preset_providers.dart)           |
 | Auth: default creds + per-host cache                    | [data/device_credentials_store.dart](../lib/features/device_config/data/device_credentials_store.dart)         |
 | Full-screen modal UI (tabs + sections)                  | [presentation/device_config_screen.dart](../lib/features/device_config/presentation/device_config_screen.dart) |
 | Entry point (Configure button on active devices)        | [scan_screen.dart](../lib/features/scan/presentation/scan_screen.dart) `_DeviceTile`                           |
@@ -41,17 +44,44 @@ behavior) to the ArtNetEsp firmware's own web config SPA.
 
 | Contract control         | JSON key     | Shown for                     | Flutter                                     |
 | ------------------------ | ------------ | ----------------------------- | ------------------------------------------- |
-| Type (select)            | `type`       | always                        | `DropdownButtonFormField<DmxType>`          |
-| Start channel (1–512)    | `channel`    | always                        | `_IntField` (1–512)                         |
-| GPIO pin (≥0)            | `pin`        | BINARY, DIMMER, SERVO         | `_IntField`, gated by `DmxType.showsPin`    |
+| Type (select)            | `type`       | always                        | `DropdownButtonFormField<DmxType>`, options from `availableDmxTypes` |
+| Start channel (1–512)    | `channel`    | always (DMX_EFFECT: "Input channel") | `_IntField` (1–512)                  |
+| GPIO pin (≥0)            | `pin`        | BINARY, DIMMER, SERVO, STRIP  | `_IntField`, gated by `DmxType.showsPin`; STRIP with `info.strip_pins` → dropdown |
 | Active level (HIGH/LOW)  | `level`      | BINARY, DIMMER                | dropdown, `DmxType.showsLevel`              |
 | On/off threshold (0–255) | `threshold`  | BINARY                        | `_IntField`, `DmxType.showsThreshold`       |
 | Strobe pulse (≥0)        | `pulse`      | DIMMER                        | `_IntField`, `DmxType.showsPulse`           |
 | Strobe multiplier (≥1)   | `multiplier` | DIMMER                        | `_IntField`, `DmxType.showsMultiplier`      |
 | Blackout on signal loss  | `blackout`   | all except DISABLED           | `CheckboxListTile`, `DmxType.showsBlackout` |
+| LED count (1–300)        | `length`     | STRIP                         | `_IntField`, `DmxType.showsStripFields`     |
+| Colour order             | `colorOrder` | STRIP                         | dropdown of `kColorOrders`                  |
+| Effect settings          | `effects`    | STRIP, DMX_EFFECT             | `_EffectSettings` (ExpansionTile) from `info.strip_effects` / `info.dmx_effects`; only non-default values kept (`setEffectParam`) |
 | + Add device / Remove    | —            | cap at `info.max_dmx_devices` | `addDevice`/`removeDevice`                  |
 
 New-device defaults (`DmxDevice.freshDefault`): `{channel:1, type:BINARY, pin:2, level:HIGH, multiplier:1, pulse:10, threshold:127, blackout:true}`.
+
+STRIP/DMX_EFFECT rules (§7.3): `STRIP` is offered only when `info.strip_effects`
+is present and disabled on other cards once `info.max_strips` strips exist;
+switching to STRIP selects `strip_pins[0]`. `DMX_EFFECT` is offered only when
+`info.dmx_effects` is present. Section warnings: more strips than
+`max_strips`; a REPEATER together with a DMX_EFFECT. Card warnings: a strip on
+`hw.ledPin`/`hw.buttonPin` (SPA parity) and — an app-only addition — a strip
+sharing a GPIO with another pin-driving device (firmware STRIP rule 4). The
+per-variant ESP32 strip-pin ranges aren't checked client-side: `info.chip`
+reports `ESP32` for every variant.
+
+**Preset** → `GET`/`POST /preset`, independent of the config draft, no tab dot
+
+- Loads on first open of the tab (no extra requests to pre-2.3 devices until
+  then); the controller is kept alive while the screen is open so unsaved rows
+  survive tab switches. Load failure → "This firmware may not support presets"
+  + **Retry**.
+- Status line from `info.preset_active` (refreshed by the 5 s `/status` poll).
+- Rows of channel + value with the SPA's validation messages; **Add channel**,
+  **Capture current input** (`GET /dmx-input`, doesn't save), **Save preset**,
+  **Clear preset** (danger confirm → `POST /preset {}`).
+- `POST /preset` reuses the config controller's credential/401 chain
+  (`runAuthenticated`) and toasts (`showToast`); a `400` shows the server's
+  `error` text.
 
 **System**
 
@@ -134,3 +164,22 @@ No version handshake exists; the app adapts by behavior:
   the config-screen header as "DMX drops: N" only when present.
 - **Compact JSON (§6).** All parsing is structural; the only substring match on
   a response body is the deliberate 1.x "too large" fallback above.
+
+## Contract 2.1.0–2.3.0 migration notes
+
+All three are `Compatible`; the app detects support from optional fields:
+
+- **2.1.0 STRIP.** `DmxType.strip`; `dmx[]` gains `length` (clamped 1–300),
+  `colorOrder` (unknown → `GRB`) and `effects` (integer values only). The app
+  always sends `length`/`colorOrder` (older firmware ignores unknown keys, and
+  both sides of the "device adjusted some values" comparison go through the
+  model, so no false warning) and sends `effects` only when non-empty, with
+  keys sorted so the comparison is order-independent. `info.strip_effects`,
+  `strip_pins`, `max_strips` are optional (`null` = not reported).
+- **2.2.0 DMX_EFFECT.** `DmxType.dmxEffect`, catalogue in `info.dmx_effects`.
+  No pin/level; reuses `effects`; disabled by the firmware when a REPEATER is
+  configured (warned in the Devices section).
+- **2.3.0 default preset.** New `GET/POST /preset` and `GET /dmx-input`
+  (client: `getPreset`, `savePreset`, `getDmxInput`); optional
+  `info.preset_channels` / `preset_active`. A `400` from `POST /preset` maps to
+  the server's error text; the "too large" mapping is limited to `/config`.

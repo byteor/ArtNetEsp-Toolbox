@@ -1,7 +1,7 @@
 /// Dart mirror of the ArtNetEsp device config schema.
 ///
-/// Source of truth: the firmware's `docs/API_UX_DESIGN.md` (contract v2.0.0,
-/// firmware 2026.2.x; the app stays compatible with 1.x) §6. Top-level
+/// Source of truth: the firmware's `docs/API_UX_DESIGN.md` (contract v2.3.0;
+/// the app stays compatible with 1.x/2.0 devices) §6. Top-level
 /// read/write keys are `host`, `universe`, `hw`, `dmx`; `info`, `_needReboot`
 /// and (effectively) `configVersion` are output-only. WiFi is intentionally
 /// absent from the contract envelope.
@@ -24,6 +24,8 @@ enum DmxType {
   dimmer('DIMMER'),
   servo('SERVO'),
   repeater('REPEATER'),
+  strip('STRIP'), // contract 2.1.0
+  dmxEffect('DMX_EFFECT'), // contract 2.2.0
   disabled('DISABLED');
 
   const DmxType(this.wire);
@@ -42,12 +44,130 @@ enum DmxType {
 
   /// Field visibility per type (§6.3 / §7.3 visibility table).
   bool get showsPin =>
-      this == DmxType.binary || this == DmxType.dimmer || this == DmxType.servo;
+      this == DmxType.binary ||
+      this == DmxType.dimmer ||
+      this == DmxType.servo ||
+      this == DmxType.strip;
   bool get showsLevel => this == DmxType.binary || this == DmxType.dimmer;
   bool get showsThreshold => this == DmxType.binary;
   bool get showsPulse => this == DmxType.dimmer;
   bool get showsMultiplier => this == DmxType.dimmer;
   bool get showsBlackout => this != DmxType.disabled;
+  bool get showsStripFields => this == DmxType.strip; // length, colorOrder
+  bool get showsEffects => this == DmxType.strip || this == DmxType.dmxEffect;
+}
+
+/// STRIP colour orders (§6.3); anything else reads as `GRB`.
+const List<String> kColorOrders = ['RGB', 'RBG', 'GRB', 'GBR', 'BRG', 'BGR'];
+
+/// Per-effect parameter overrides: `{effectId: {paramKey: int}}` (§6.3).
+typedef EffectOverrides = Map<String, Map<String, int>>;
+
+/// One tunable parameter of a built-in effect (§6.5 `strip_effects[].params`).
+class EffectParamInfo {
+  const EffectParamInfo({
+    required this.key,
+    required this.label,
+    required this.min,
+    required this.max,
+    required this.defaultValue,
+  });
+
+  final String key;
+  final String label;
+  final int min;
+  final int max;
+  final int defaultValue;
+
+  /// Returns null for an entry without a usable `key`.
+  static EffectParamInfo? tryParse(Object? json) {
+    if (json is! Map) return null;
+    final key = json['key'];
+    if (key is! String || key.isEmpty) return null;
+    final min = _asInt(json['min'], 0);
+    final max = _asInt(json['max'], 255);
+    return EffectParamInfo(
+      key: key,
+      label: _asString(json['label'], key),
+      min: min,
+      max: max < min ? min : max,
+      defaultValue: _asInt(json['default'], min),
+    );
+  }
+}
+
+/// A built-in effect descriptor from `info.strip_effects` / `info.dmx_effects`
+/// (§6.5). [value] is the DMX effect-select value; [id] keys `dmx[].effects`.
+class EffectInfo {
+  const EffectInfo({
+    required this.value,
+    required this.id,
+    required this.name,
+    this.params = const [],
+  });
+
+  final int value;
+  final String id;
+  final String name;
+  final List<EffectParamInfo> params;
+
+  /// Returns null for an entry missing `value` or `id`.
+  static EffectInfo? tryParse(Object? json) {
+    if (json is! Map) return null;
+    final value = json['value'];
+    final id = json['id'];
+    if (value is! int || id is! String || id.isEmpty) return null;
+    final rawParams = json['params'];
+    return EffectInfo(
+      value: value,
+      id: id,
+      name: _asString(json['name'], id),
+      params: rawParams is List
+          ? rawParams
+              .map(EffectParamInfo.tryParse)
+              .whereType<EffectParamInfo>()
+              .toList()
+          : const [],
+    );
+  }
+}
+
+List<EffectInfo>? _effectList(Object? v) => v is List
+    ? v.map(EffectInfo.tryParse).whereType<EffectInfo>().toList()
+    : null;
+
+int? _optInt(Object? v) => v is int ? v : null;
+
+String _normColorOrder(Object? v) {
+  final u = v is String ? v.toUpperCase() : '';
+  return kColorOrders.contains(u) ? u : 'GRB';
+}
+
+/// Integer values only (others ignored, §6.3); empty effect objects dropped.
+EffectOverrides _parseEffects(Object? v) {
+  if (v is! Map) return const {};
+  final out = <String, Map<String, int>>{};
+  v.forEach((id, params) {
+    if (id is! String || params is! Map) return;
+    final m = <String, int>{};
+    params.forEach((k, val) {
+      if (k is String && val is int) m[k] = val;
+    });
+    if (m.isNotEmpty) out[id] = m;
+  });
+  return out;
+}
+
+/// Sorted copy so serialization (and dirty/adjusted comparisons) doesn't
+/// depend on edit order.
+Map<String, dynamic> _effectsToJson(EffectOverrides fx) {
+  final ids = fx.keys.toList()..sort();
+  return {
+    for (final id in ids)
+      id: {
+        for (final k in (fx[id]!.keys.toList()..sort())) k: fx[id]![k],
+      },
+  };
 }
 
 /// One `dmx[]` entry (§6.3).
@@ -61,9 +181,12 @@ class DmxDevice {
     this.pulse = 10,
     this.multiplier = 1,
     this.blackout = true,
+    this.length = 60,
+    this.colorOrder = 'GRB',
+    this.effects = const {},
   });
 
-  final int channel; // start DMX channel; UI range 1..512
+  final int channel; // start DMX channel (DMX_EFFECT: input); UI range 1..512
   final DmxType type;
   final int pin;
   final String level; // 'HIGH' or 'LOW'
@@ -71,6 +194,9 @@ class DmxDevice {
   final int pulse;
   final int multiplier;
   final bool blackout;
+  final int length; // STRIP LED count, 1..300
+  final String colorOrder; // STRIP, one of kColorOrders
+  final EffectOverrides effects; // STRIP / DMX_EFFECT
 
   /// Defaults for a freshly added device (§7.3).
   static const DmxDevice freshDefault = DmxDevice(
@@ -93,9 +219,14 @@ class DmxDevice {
         pulse: _asInt(json['pulse'], 10),
         multiplier: _asInt(json['multiplier'], 1),
         blackout: _asBool(json['blackout'], true),
+        length: _asInt(json['length'], 60).clamp(1, 300),
+        colorOrder: _normColorOrder(json['colorOrder']),
+        effects: _parseEffects(json['effects']),
       );
 
   /// Serializes every field; the device stores/round-trips unused ones (§6.3).
+  /// `length`/`colorOrder` are always sent (pre-2.1 firmware ignores them);
+  /// `effects` only when non-empty, as the firmware does.
   Map<String, dynamic> toJson() => {
         'channel': channel,
         'type': type.wire,
@@ -105,6 +236,9 @@ class DmxDevice {
         'pulse': pulse,
         'multiplier': multiplier,
         'blackout': blackout,
+        'length': length,
+        'colorOrder': colorOrder,
+        if (effects.isNotEmpty) 'effects': _effectsToJson(effects),
       };
 
   DmxDevice copyWith({
@@ -116,6 +250,9 @@ class DmxDevice {
     int? pulse,
     int? multiplier,
     bool? blackout,
+    int? length,
+    String? colorOrder,
+    EffectOverrides? effects,
   }) =>
       DmxDevice(
         channel: channel ?? this.channel,
@@ -126,6 +263,9 @@ class DmxDevice {
         pulse: pulse ?? this.pulse,
         multiplier: multiplier ?? this.multiplier,
         blackout: blackout ?? this.blackout,
+        length: length ?? this.length,
+        colorOrder: colorOrder ?? this.colorOrder,
+        effects: effects ?? this.effects,
       );
 
   // Any value other than (case-insensitive) "high" reads as LOW (§6.3).
@@ -214,6 +354,12 @@ class DeviceRuntimeInfo {
     this.freeHeap = 0,
     this.ota = false,
     this.droppedWrites,
+    this.stripEffects,
+    this.stripPins,
+    this.maxStrips,
+    this.dmxEffects,
+    this.presetChannels,
+    this.presetActive,
   });
 
   final String id;
@@ -231,6 +377,20 @@ class DeviceRuntimeInfo {
   /// a board without a DMX port) — distinct from 0.
   final int? droppedWrites;
 
+  // ---- All optional; null = not reported by this firmware/board. ----
+  /// `strip_effects` (2.1.0): STRIP effect catalogue; presence enables STRIP.
+  final List<EffectInfo>? stripEffects;
+  /// `strip_pins` (2.1.0): allowed STRIP GPIOs where restricted (ESP8266).
+  final List<int>? stripPins;
+  /// `max_strips` (2.1.0).
+  final int? maxStrips;
+  /// `dmx_effects` (2.2.0): DMX_EFFECT catalogue; presence enables DMX_EFFECT.
+  final List<EffectInfo>? dmxEffects;
+  /// `preset_channels` (2.3.0): channels in the default DMX preset.
+  final int? presetChannels;
+  /// `preset_active` (2.3.0): the preset is driving the devices right now.
+  final bool? presetActive;
+
   factory DeviceRuntimeInfo.fromJson(Map<String, dynamic> json) =>
       DeviceRuntimeInfo(
         id: _asString(json['id'], ''),
@@ -246,6 +406,15 @@ class DeviceRuntimeInfo {
         droppedWrites: json['dmx_dropped_writes'] is num
             ? (json['dmx_dropped_writes'] as num).toInt()
             : null,
+        stripEffects: _effectList(json['strip_effects']),
+        stripPins: json['strip_pins'] is List
+            ? (json['strip_pins'] as List).whereType<int>().toList()
+            : null,
+        maxStrips: _optInt(json['max_strips']),
+        dmxEffects: _effectList(json['dmx_effects']),
+        presetChannels: _optInt(json['preset_channels']),
+        presetActive:
+            json['preset_active'] is bool ? json['preset_active'] as bool : null,
       );
 }
 

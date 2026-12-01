@@ -264,6 +264,24 @@ class DeviceConfigController extends Notifier<DeviceConfigState> {
     }
   }
 
+  /// Runs a mutating call on behalf of a sibling controller for this device
+  /// (e.g. the default-preset editor), sharing the working credentials and
+  /// the 401 retry chain. If every credential is rejected the credentials
+  /// prompt is shown and the [DeviceAuthException] is rethrown.
+  Future<T> runAuthenticated<T>(
+      Future<T> Function(DeviceCredentials?) action) async {
+    try {
+      return await _attemptWithAuth(action);
+    } on DeviceAuthException {
+      _failAuth();
+      rethrow;
+    }
+  }
+
+  /// Shows a transient message on the config screen.
+  void showToast(String message) => state = state.copyWith(
+      toastSeq: state.toastSeq + 1, toastMessage: message);
+
   /// Runs a mutating [action], retrying with each available credential when the
   /// device answers `401`: the current creds, then those remembered for this
   /// host, then the app-wide default (§5.2). On the first success the working
