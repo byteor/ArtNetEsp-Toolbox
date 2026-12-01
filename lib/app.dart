@@ -2,18 +2,19 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'core/network/network_change_providers.dart';
+import 'core/settings/settings_providers.dart';
 import 'features/artnet/presentation/monitor_screen.dart';
 import 'features/artnet/presentation/transmit_screen.dart';
 import 'features/dashboard/presentation/dashboard_screen.dart';
 import 'features/scan/presentation/scan_screen.dart';
 import 'features/settings/presentation/settings_screen.dart';
 
-/// Root MaterialApp (Material 3).
-class ArtNetApp extends StatelessWidget {
+/// Root MaterialApp (Material 3, light + dark; the theme setting picks which).
+class ArtNetApp extends ConsumerWidget {
   const ArtNetApp({super.key});
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final seed = Colors.indigo;
     return MaterialApp(
       title: 'ArtNetEsp Toolbox',
@@ -29,6 +30,7 @@ class ArtNetApp extends StatelessWidget {
           brightness: Brightness.dark,
         ),
       ),
+      themeMode: ref.watch(settingsProvider.select((s) => s.themeMode)),
       home: const RootShell(),
     );
   }
