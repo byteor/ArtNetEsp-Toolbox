@@ -105,7 +105,8 @@ sockets; mDNS uses the OS service-discovery stack via the `nsd` plugin.
         <b>Settings</b><br/>
         Broadcast address, prefer-computed-broadcast toggle, Art-Net
         UDP port, mDNS service types, listen timeout, monitor packet-log limit,
-        default device HTTP-auth credentials, debug-logging toggle. Persisted with
+        default device HTTP-auth credentials, theme (Auto / Light / Dark — Auto follows
+        the system), debug-logging toggle. Persisted with
         `shared_preferences`, except device credentials (default + per-device), which
         are stored <b>encrypted</b> via `flutter_secure_storage` (Keychain / Android
         Keystore)

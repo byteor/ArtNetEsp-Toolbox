@@ -1,3 +1,4 @@
+import 'package:flutter/material.dart' show ThemeMode;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -54,6 +55,9 @@ class SettingsController extends Notifier<AppSettings> {
 
   Future<void> setPacketDisplayLimit(int limit) =>
       update(state.copyWith(packetDisplayLimit: limit));
+
+  Future<void> setThemeMode(ThemeMode mode) =>
+      update(state.copyWith(themeMode: mode));
 }
 
 final settingsProvider =

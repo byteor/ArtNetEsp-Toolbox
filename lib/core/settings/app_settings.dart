@@ -1,3 +1,5 @@
+import 'package:flutter/material.dart' show ThemeMode;
+
 /// Default mDNS service types browsed by the app.
 ///
 /// `_http._tcp` and `_ws._tcp` match the user's ESP firmware (web config UI /
@@ -20,6 +22,7 @@ class AppSettings {
     this.debugLogging = false,
     this.listenTimeoutMs = 3000,
     this.packetDisplayLimit = 500,
+    this.themeMode = ThemeMode.system,
   });
 
   /// UDP port for Art-Net (spec default 6454).
@@ -46,6 +49,9 @@ class AppSettings {
   /// Max packets retained/shown in the Art-Net monitor's recent-packets log.
   final int packetDisplayLimit;
 
+  /// Light, dark, or follow the system (Auto).
+  final ThemeMode themeMode;
+
   Duration get listenTimeout => Duration(milliseconds: listenTimeoutMs);
 
   static const AppSettings defaults = AppSettings();
@@ -58,6 +64,7 @@ class AppSettings {
     bool? debugLogging,
     int? listenTimeoutMs,
     int? packetDisplayLimit,
+    ThemeMode? themeMode,
   }) {
     return AppSettings(
       artNetPort: artNetPort ?? this.artNetPort,
@@ -68,6 +75,7 @@ class AppSettings {
       debugLogging: debugLogging ?? this.debugLogging,
       listenTimeoutMs: listenTimeoutMs ?? this.listenTimeoutMs,
       packetDisplayLimit: packetDisplayLimit ?? this.packetDisplayLimit,
+      themeMode: themeMode ?? this.themeMode,
     );
   }
 }

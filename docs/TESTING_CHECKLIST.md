@@ -56,6 +56,8 @@ A manual pass for the diagnostic features, plus no-hardware desk-test scripts.
 - [ ] Changing broadcast address / port / timeout / mDNS types persists across an
       app restart.
 - [ ] Toggling **Debug logging** changes log verbosity on the Dashboard.
+- [ ] **Appearance › Theme**: Light and Dark switch at once and survive a restart;
+      Auto follows the system dark mode when toggled while the app is open.
 
 ---
 

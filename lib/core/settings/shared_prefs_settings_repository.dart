@@ -1,3 +1,4 @@
+import 'package:flutter/material.dart' show ThemeMode;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'app_settings.dart';
@@ -16,6 +17,7 @@ class SharedPrefsSettingsRepository implements SettingsRepository {
   static const String _kDebug = 'debug_logging';
   static const String _kTimeout = 'listen_timeout_ms';
   static const String _kPacketLimit = 'packet_display_limit';
+  static const String _kThemeMode = 'theme_mode';
 
   @override
   Future<AppSettings> load() async {
@@ -31,6 +33,7 @@ class SharedPrefsSettingsRepository implements SettingsRepository {
       debugLogging: _prefs.getBool(_kDebug) ?? d.debugLogging,
       listenTimeoutMs: _prefs.getInt(_kTimeout) ?? d.listenTimeoutMs,
       packetDisplayLimit: _prefs.getInt(_kPacketLimit) ?? d.packetDisplayLimit,
+      themeMode: _readThemeMode() ?? d.themeMode,
     );
   }
 
@@ -43,5 +46,16 @@ class SharedPrefsSettingsRepository implements SettingsRepository {
     await _prefs.setBool(_kDebug, settings.debugLogging);
     await _prefs.setInt(_kTimeout, settings.listenTimeoutMs);
     await _prefs.setInt(_kPacketLimit, settings.packetDisplayLimit);
+    await _prefs.setString(_kThemeMode, settings.themeMode.name);
+  }
+
+  /// Stored as `system`/`light`/`dark`; anything else (or a non-string) is
+  /// treated as unset.
+  ThemeMode? _readThemeMode() {
+    final raw = _prefs.get(_kThemeMode);
+    for (final m in ThemeMode.values) {
+      if (m.name == raw) return m;
+    }
+    return null;
   }
 }
