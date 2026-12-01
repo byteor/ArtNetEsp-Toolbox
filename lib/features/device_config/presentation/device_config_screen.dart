@@ -5,7 +5,10 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../data/device_config_providers.dart';
 import '../data/device_credentials_store.dart';
+import '../data/device_preset_providers.dart';
 import '../domain/device_config_model.dart';
+import '../domain/device_rules.dart';
+import '../domain/gpio_rules.dart';
 
 /// Opens the full-screen device-configuration modal for [host]:[port].
 Future<void> showDeviceConfigScreen(
@@ -21,8 +24,8 @@ Future<void> showDeviceConfigScreen(
   );
 }
 
-/// Mirrors the firmware config SPA (`docs/API_UX_DESIGN.md` §7): a 3-tab editor
-/// (General · Devices · System) over the device REST API. WiFi is out of scope
+/// Mirrors the firmware config SPA (`docs/API_UX_DESIGN.md` §7): a 4-tab editor
+/// (General · Devices · Preset · System) over the device REST API. WiFi is out of scope
 /// per the contract. See docs/DEVICE_CONFIG_PARITY.md.
 class DeviceConfigScreen extends ConsumerWidget {
   const DeviceConfigScreen({super.key, required this.target});
@@ -107,9 +110,12 @@ class _Loaded extends ConsumerWidget {
     final ctrl = ref.read(provider.notifier);
     final draft = state.draft!;
     final info = draft.info;
+    // Keep the preset editor alive across tab switches so unsaved rows survive
+    // (§7.3); it is disposed with this screen.
+    ref.watch(devicePresetControllerProvider(target).select((_) => 0));
 
     return DefaultTabController(
-      length: 3,
+      length: 4,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -121,6 +127,8 @@ class _Loaded extends ConsumerWidget {
             tabs: [
               _DirtyTab('General', state.isDirty(ConfigSection.general)),
               _DirtyTab('Devices', state.isDirty(ConfigSection.devices)),
+              // Preset edits are not tracked by the tab dot (§7.1).
+              const _DirtyTab('Preset', false),
               _DirtyTab('System', state.isDirty(ConfigSection.system)),
             ],
           ),
@@ -129,6 +137,7 @@ class _Loaded extends ConsumerWidget {
               children: [
                 _GeneralSection(target: target),
                 _DevicesSection(target: target),
+                _PresetSection(target: target),
                 _SystemSection(target: target),
               ],
             ),
@@ -299,6 +308,8 @@ class _Header extends StatelessWidget {
       'Up ${_uptime(info.uptime)}',
       '${(info.freeHeap / 1024).round()} KB free',
       if (info.rssi != 0) '${info.rssi} dBm',
+      // Contract 2.0 §5: only shown when the device reports the counter.
+      if (info.droppedWrites != null) 'DMX drops: ${info.droppedWrites}',
     ];
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
@@ -435,6 +446,8 @@ class _DevicesSection extends ConsumerWidget {
     final ctrl = ref.read(provider.notifier);
     final d = state.draft!;
     final atMax = d.dmx.length >= d.info.maxDmxDevices;
+    final errorStyle = TextStyle(color: Theme.of(context).colorScheme.error);
+    final maxStrips = d.info.maxStrips;
 
     return ListView(
       padding: const EdgeInsets.all(16),
@@ -449,7 +462,26 @@ class _DevicesSection extends ConsumerWidget {
             child: Text(
               'At least one device is required — add one or set a device to '
               'Disabled instead of removing the last.',
-              style: TextStyle(color: Theme.of(context).colorScheme.error),
+              style: errorStyle,
+            ),
+          ),
+        if (stripsOverLimit(d.dmx, d.info))
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Text(
+              'This board supports at most $maxStrips STRIP '
+              'device${maxStrips == 1 ? '' : 's'}; extra strips will be '
+              'disabled by the firmware.',
+              style: errorStyle,
+            ),
+          ),
+        if (dmxEffectsBlockedByRepeater(d.dmx))
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Text(
+              'A REPEATER owns the DMX output, so the firmware will disable '
+              'every DMX effect device. Use one or the other on this board.',
+              style: errorStyle,
             ),
           ),
         const SizedBox(height: 8),
@@ -457,7 +489,9 @@ class _DevicesSection extends ConsumerWidget {
           _DeviceCard(
             key: ValueKey('dmx-$i'),
             index: i,
-            device: d.dmx[i],
+            devices: d.dmx,
+            info: d.info,
+            hw: d.hw,
             onChanged: (dev) => ctrl.setDevice(i, dev),
             onRemove: () => ctrl.removeDevice(i),
           ),
@@ -483,19 +517,44 @@ class _DeviceCard extends StatelessWidget {
   const _DeviceCard({
     super.key,
     required this.index,
-    required this.device,
+    required this.devices,
+    required this.info,
+    required this.hw,
     required this.onChanged,
     required this.onRemove,
   });
 
   final int index;
-  final DmxDevice device;
+  final List<DmxDevice> devices;
+  final DeviceRuntimeInfo info;
+  final HardwareConfig hw;
   final ValueChanged<DmxDevice> onChanged;
   final VoidCallback onRemove;
 
+  static String _typeLabel(DmxType t) => switch (t) {
+        DmxType.binary => 'Relay (BINARY)',
+        DmxType.dimmer => 'Dimmer',
+        DmxType.servo => 'Servo',
+        DmxType.repeater => 'Repeater (DMX out)',
+        DmxType.strip => 'LED strip',
+        DmxType.dmxEffect => 'DMX effect',
+        DmxType.disabled => 'Disabled',
+      };
+
   @override
   Widget build(BuildContext context) {
+    final device = devices[index];
     final t = device.type;
+    final chip = info.chip;
+    final errorStyle = TextStyle(
+      color: Theme.of(context).colorScheme.error,
+      fontSize: 12,
+    );
+    final stripPins = info.stripPins;
+    final blockStrip = stripLimitHit(devices, info) && t != DmxType.strip;
+    final effects =
+        t == DmxType.strip ? info.stripEffects : info.dmxEffects;
+    final sharedWith = stripPinSharedWith(devices, index);
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(12),
@@ -523,28 +582,26 @@ class _DeviceCard extends StatelessWidget {
                 isDense: true,
                 border: OutlineInputBorder(),
               ),
-              items: const [
-                DropdownMenuItem(
-                  value: DmxType.binary,
-                  child: Text('Relay (BINARY)'),
-                ),
-                DropdownMenuItem(value: DmxType.dimmer, child: Text('Dimmer')),
-                DropdownMenuItem(value: DmxType.servo, child: Text('Servo')),
-                DropdownMenuItem(
-                  value: DmxType.repeater,
-                  child: Text('Repeater (DMX out)'),
-                ),
-                DropdownMenuItem(
-                  value: DmxType.disabled,
-                  child: Text('Disabled'),
-                ),
+              items: [
+                for (final type in availableDmxTypes(info, current: t))
+                  DropdownMenuItem(
+                    value: type,
+                    // §7.3: STRIP is disabled on other cards at max_strips.
+                    enabled: !(type == DmxType.strip && blockStrip),
+                    child: Text(_typeLabel(type)),
+                  ),
               ],
-              onChanged: (v) =>
-                  onChanged(device.copyWith(type: v ?? device.type)),
+              onChanged: (v) => onChanged(
+                  v == null ? device : changeDmxType(device, v, info)),
             ),
             const SizedBox(height: 12),
             _IntField(
-              label: 'Start channel (1–512)',
+              label: t == DmxType.dmxEffect
+                  ? 'Input channel (1–512)'
+                  : 'Start channel (1–512)',
+              helper: t == DmxType.dmxEffect
+                  ? 'Its value selects the effect; 0 = off.'
+                  : null,
               value: device.channel,
               min: 1,
               max: 512,
@@ -552,11 +609,83 @@ class _DeviceCard extends StatelessWidget {
             ),
             if (t.showsPin) ...[
               const SizedBox(height: 12),
+              if (t == DmxType.strip && stripPins != null && stripPins.isNotEmpty)
+                DropdownButtonFormField<int>(
+                  key: ValueKey('strip-pin-$index-${device.pin}'),
+                  initialValue: device.pin,
+                  decoration: const InputDecoration(
+                    labelText: 'GPIO pin',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                  items: [
+                    for (final p in {...stripPins, device.pin})
+                      DropdownMenuItem(value: p, child: Text('$p')),
+                  ],
+                  onChanged: (v) =>
+                      onChanged(device.copyWith(pin: v ?? device.pin)),
+                )
+              else
+                _IntField(
+                  label: 'GPIO pin',
+                  value: device.pin,
+                  min: 0,
+                  onChanged: (v) => onChanged(device.copyWith(pin: v)),
+                ),
+              // Contract 2.0 §3: the firmware forces entries with an invalid
+              // pin to DISABLED without an error — warn before saving.
+              if (!isValidGpioPin(chip, device.pin))
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    'GPIO ${device.pin} is not usable on $chip — the device '
+                    'will disable this entry on save.',
+                    style: errorStyle,
+                  ),
+                ),
+              // Contract 2.1 STRIP rules (3) and (4).
+              if (stripPinIsReserved(device, hw))
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    'GPIO ${device.pin} is the status LED or button pin; the '
+                    'firmware will disable this strip. Pick another pin.',
+                    style: errorStyle,
+                  ),
+                ),
+              if (sharedWith != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    'GPIO ${device.pin} is also used by Device '
+                    '${sharedWith + 1}; the firmware may disable this strip.',
+                    style: errorStyle,
+                  ),
+                ),
+            ],
+            if (t.showsStripFields) ...[
+              const SizedBox(height: 12),
               _IntField(
-                label: 'GPIO pin',
-                value: device.pin,
-                min: 0,
-                onChanged: (v) => onChanged(device.copyWith(pin: v)),
+                label: 'LED count (1–300)',
+                value: device.length,
+                min: 1,
+                max: 300,
+                onChanged: (v) => onChanged(device.copyWith(length: v)),
+              ),
+              const SizedBox(height: 12),
+              DropdownButtonFormField<String>(
+                initialValue: device.colorOrder,
+                decoration: const InputDecoration(
+                  labelText: 'Colour order',
+                  isDense: true,
+                  border: OutlineInputBorder(),
+                ),
+                items: [
+                  for (final o in kColorOrders)
+                    DropdownMenuItem(value: o, child: Text(o)),
+                ],
+                onChanged: (v) => onChanged(
+                    device.copyWith(colorOrder: v ?? device.colorOrder)),
               ),
             ],
             if (t.showsLevel) ...[
@@ -612,9 +741,222 @@ class _DeviceCard extends StatelessWidget {
                 onChanged: (v) =>
                     onChanged(device.copyWith(blackout: v ?? device.blackout)),
               ),
+            if (t.showsEffects && effects != null)
+              _EffectSettings(
+                effects: effects,
+                value: device.effects,
+                onChanged: (fx) => onChanged(device.copyWith(effects: fx)),
+              ),
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Collapsible per-effect parameter overrides for STRIP / DMX_EFFECT (§7.3),
+/// rendered from the device's discovered catalogue. Only non-default values are
+/// kept (see [setEffectParam]).
+class _EffectSettings extends StatelessWidget {
+  const _EffectSettings({
+    required this.effects,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final List<EffectInfo> effects;
+  final EffectOverrides value;
+  final ValueChanged<EffectOverrides> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return ExpansionTile(
+      title: const Text('Effect settings'),
+      tilePadding: EdgeInsets.zero,
+      childrenPadding: const EdgeInsets.only(bottom: 8),
+      expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final fx in effects) ...[
+          const SizedBox(height: 8),
+          Text('${fx.name} — DMX value ${fx.value}',
+              style: theme.textTheme.titleSmall),
+          if (fx.params.isEmpty)
+            Text('No settings.', style: theme.textTheme.bodySmall),
+          for (final p in fx.params) ...[
+            const SizedBox(height: 8),
+            _OptIntField(
+              label: p.label,
+              hint: '${p.defaultValue}',
+              helper: '${p.min}–${p.max}, default ${p.defaultValue}',
+              value: value[fx.id]?[p.key],
+              onChanged: (v) => onChanged(setEffectParam(value, fx, p, v)),
+            ),
+          ],
+        ],
+      ],
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Preset (contract 2.3.0 §5.6)
+// ---------------------------------------------------------------------------
+
+class _PresetSection extends ConsumerStatefulWidget {
+  const _PresetSection({required this.target});
+  final DeviceTarget target;
+
+  @override
+  ConsumerState<_PresetSection> createState() => _PresetSectionState();
+}
+
+class _PresetSectionState extends ConsumerState<_PresetSection> {
+  @override
+  void initState() {
+    super.initState();
+    // Fetch on first open only; pre-2.3 devices see no traffic otherwise.
+    Future.microtask(() => ref
+        .read(devicePresetControllerProvider(widget.target).notifier)
+        .ensureLoaded());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final provider = devicePresetControllerProvider(widget.target);
+    final st = ref.watch(provider);
+    final ctrl = ref.read(provider.notifier);
+    final info = ref.watch(deviceConfigControllerProvider(widget.target)
+        .select((s) => s.draft?.info));
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+
+    if (!st.loaded) {
+      if (st.loadError.isEmpty) {
+        return const Center(child: Text('Loading…'));
+      }
+      return ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Text(
+            "Couldn't load the preset: ${st.loadError}. This firmware may not "
+            'support presets.',
+            style: TextStyle(color: scheme.error),
+          ),
+          const SizedBox(height: 12),
+          FilledButton.icon(
+            onPressed: st.loading ? null : ctrl.load,
+            icon: const Icon(Icons.refresh),
+            label: const Text('Retry'),
+          ),
+        ],
+      );
+    }
+
+    final error = st.validation.error;
+    final dirty = st.dirty;
+    final String status;
+    if (st.saved.isEmpty) {
+      status = 'No preset saved — devices black out on DMX silence as usual.';
+    } else if (info?.presetActive == true) {
+      status = 'Active now: no Art-Net is coming in.';
+    } else {
+      status = 'Standing by: live Art-Net is in control.';
+    }
+
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Text(
+          'DMX values the devices get, as if a console sent them, whenever no '
+          'Art-Net is coming in: from power-on until the first packet (also '
+          'while WiFi is down) and after 5 s of silence. Channels not listed '
+          'are 0. Devices with blackout turned off keep their last value once '
+          'a console has been heard. Applies immediately, no reboot.',
+          style: theme.textTheme.bodySmall,
+        ),
+        const SizedBox(height: 8),
+        Text(status, style: theme.textTheme.titleSmall),
+        const SizedBox(height: 12),
+        for (var i = 0; i < st.rows.length; i++)
+          Padding(
+            key: ValueKey('preset-row-$i'),
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: _StrField(
+                    label: 'DMX channel',
+                    value: st.rows[i].channel,
+                    numeric: true,
+                    onChanged: (v) => ctrl.setRow(i, channel: v),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: _StrField(
+                    label: 'Value (0–255)',
+                    value: st.rows[i].value,
+                    numeric: true,
+                    onChanged: (v) => ctrl.setRow(i, value: v),
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Remove',
+                  icon: const Icon(Icons.close),
+                  onPressed: st.busy ? null : () => ctrl.removeRow(i),
+                ),
+              ],
+            ),
+          ),
+        if (st.rows.isEmpty)
+          Text('No channels yet.', style: theme.textTheme.bodySmall),
+        if (error != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(error, style: TextStyle(color: scheme.error)),
+          ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            OutlinedButton.icon(
+              onPressed:
+                  st.busy || st.rows.length >= 512 ? null : ctrl.addRow,
+              icon: const Icon(Icons.add),
+              label: const Text('Add channel'),
+            ),
+            OutlinedButton.icon(
+              onPressed: st.busy ? null : ctrl.capture,
+              icon: const Icon(Icons.input),
+              label: const Text('Capture current input'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        FilledButton(
+          onPressed: (dirty && error == null && !st.busy) ? ctrl.save : null,
+          child: Text(st.busy ? 'Saving…' : (dirty ? 'Save preset' : 'Saved')),
+        ),
+        const SizedBox(height: 8),
+        OutlinedButton(
+          style: OutlinedButton.styleFrom(foregroundColor: scheme.error),
+          onPressed: st.busy || (st.saved.isEmpty && st.rows.isEmpty)
+              ? null
+              : () async {
+                  if (await _confirm(
+                    context,
+                    'Clear the default preset?',
+                    'Devices will go back to blacking out on DMX silence.',
+                    danger: true,
+                  )) {
+                    ctrl.clear();
+                  }
+                },
+          child: const Text('Clear preset'),
+        ),
+      ],
     );
   }
 }
@@ -702,6 +1044,12 @@ class _SystemSection extends ConsumerWidget {
               min: 0,
               onChanged: (v) => ctrl.setHardware(hw.copyWith(ledPin: v)),
             ),
+            if (!isValidGpioPin(d.info.chip, hw.ledPin))
+              Text(
+                'GPIO ${hw.ledPin} is not usable on ${d.info.chip} — the '
+                'device will keep the previous value.',
+                style: TextStyle(color: scheme.error, fontSize: 12),
+              ),
             const SizedBox(height: 12),
             _IntField(
               label: 'Button pin',
@@ -709,6 +1057,12 @@ class _SystemSection extends ConsumerWidget {
               min: 0,
               onChanged: (v) => ctrl.setHardware(hw.copyWith(buttonPin: v)),
             ),
+            if (!isValidGpioPin(d.info.chip, hw.buttonPin))
+              Text(
+                'GPIO ${hw.buttonPin} is not usable on ${d.info.chip} — the '
+                'device will keep the previous value.',
+                style: TextStyle(color: scheme.error, fontSize: 12),
+              ),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('WiFi power saving (higher latency)'),
@@ -731,16 +1085,24 @@ class _SystemSection extends ConsumerWidget {
                 onChanged: (v) => ctrl.setHardware(hw.copyWith(authUser: v)),
               ),
               const SizedBox(height: 12),
-              _StrField(
-                label: 'Password',
-                value: hw.authPass,
-                obscure: true,
-                onChanged: (v) => ctrl.setHardware(hw.copyWith(authPass: v)),
+              // Contract 2.0 §1: the stored password is write-only; this field
+              // is keyed on savedGeneration so it re-mounts after every
+              // load/save instead of echoing the fetched model value. A
+              // pending user-typed replacement isn't secret (they just typed
+              // it), so it's re-seeded on remount — only the fetched password
+              // is never shown.
+              _PasswordField(
+                key: ValueKey('authPass-${state.savedGeneration}'),
+                pending: hw.authPass == state.saved!.hw.authPass
+                    ? ''
+                    : hw.authPass,
+                onChanged: ctrl.setAuthPassInput,
               ),
               const SizedBox(height: 4),
               Text(
-                'After enabling auth and saving, the device will ask for these '
-                'credentials on the next change/reboot/reset.',
+                'Leave the password blank to keep the current one. To stop '
+                'requiring a password, turn the switch above off. The device '
+                'asks for these credentials on the next change/reboot/reset.',
                 style: Theme.of(context).textTheme.bodySmall,
               ),
             ],
@@ -941,7 +1303,7 @@ class _StrField extends StatefulWidget {
     this.helper,
     required this.value,
     this.maxLength,
-    this.obscure = false,
+    this.numeric = false,
     required this.onChanged,
   });
 
@@ -949,7 +1311,7 @@ class _StrField extends StatefulWidget {
   final String? helper;
   final String value;
   final int? maxLength;
-  final bool obscure;
+  final bool numeric; // digits-only keyboard + input
   final ValueChanged<String> onChanged;
 
   @override
@@ -980,13 +1342,127 @@ class _StrFieldState extends State<_StrField> {
     return TextField(
       controller: _c,
       focusNode: _focus,
-      obscureText: widget.obscure,
       maxLength: widget.maxLength,
+      keyboardType: widget.numeric ? TextInputType.number : null,
+      inputFormatters:
+          widget.numeric ? [FilteringTextInputFormatter.digitsOnly] : null,
       onChanged: widget.onChanged,
       decoration: InputDecoration(
         labelText: widget.label,
         helperText: widget.helper,
         border: const OutlineInputBorder(),
+        isDense: true,
+      ),
+    );
+  }
+}
+
+/// Optional integer field: empty means "unset" (null) and shows [hint] as a
+/// placeholder. Same focus-aware re-sync as [_IntField]. Values aren't clamped
+/// while typing — the firmware clamps effect params to their range at use.
+class _OptIntField extends StatefulWidget {
+  const _OptIntField({
+    required this.label,
+    this.hint,
+    this.helper,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final String label;
+  final String? hint;
+  final String? helper;
+  final int? value;
+  final ValueChanged<int?> onChanged;
+
+  @override
+  State<_OptIntField> createState() => _OptIntFieldState();
+}
+
+class _OptIntFieldState extends State<_OptIntField> {
+  late final TextEditingController _c =
+      TextEditingController(text: widget.value?.toString() ?? '');
+  final FocusNode _focus = FocusNode();
+
+  @override
+  void didUpdateWidget(covariant _OptIntField old) {
+    super.didUpdateWidget(old);
+    final s = widget.value?.toString() ?? '';
+    if (!_focus.hasFocus && _c.text != s) _c.text = s;
+  }
+
+  @override
+  void dispose() {
+    _c.dispose();
+    _focus.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TextField(
+      controller: _c,
+      focusNode: _focus,
+      keyboardType: TextInputType.number,
+      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+      onChanged: (t) => widget.onChanged(int.tryParse(t)),
+      decoration: InputDecoration(
+        labelText: widget.label,
+        hintText: widget.hint,
+        helperText: widget.helper,
+        border: const OutlineInputBorder(),
+        isDense: true,
+      ),
+    );
+  }
+}
+
+/// Device auth password input (contract 2.0 §1). Unlike [_StrField] it never
+/// displays the fetched model value: the device can't return the real
+/// password, so a field with no pending change starts blank ("unchanged").
+/// A pending (user-typed, unsaved) replacement is re-shown on remount via
+/// [pending] — it isn't secret, the user just typed it. Typing sends a
+/// replacement via [onChanged]; erasing back to empty reverts to "keep
+/// current". The parent re-keys this widget after each load/save so it
+/// starts fresh from [pending].
+class _PasswordField extends StatefulWidget {
+  const _PasswordField({
+    super.key,
+    required this.pending,
+    required this.onChanged,
+  });
+
+  final String pending;
+  final ValueChanged<String> onChanged;
+
+  @override
+  State<_PasswordField> createState() => _PasswordFieldState();
+}
+
+class _PasswordFieldState extends State<_PasswordField> {
+  late final TextEditingController _c = TextEditingController(
+    text: widget.pending,
+  );
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TextField(
+      controller: _c,
+      obscureText: true,
+      autocorrect: false,
+      enableSuggestions: false,
+      onChanged: widget.onChanged,
+      decoration: const InputDecoration(
+        labelText: 'Password',
+        hintText: 'unchanged',
+        helperText: 'Leave blank to keep the current password.',
+        border: OutlineInputBorder(),
         isDense: true,
       ),
     );

@@ -3,10 +3,15 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../domain/device_config_model.dart';
+import '../domain/dmx_preset.dart';
 
-/// Firmware API contract version this client targets. When the firmware bumps
-/// its contract, follow the sync procedure in docs/DEVICE_CONFIG_PARITY.md.
-const String kSupportedContractVersion = '1.0.0';
+/// Newest firmware API contract version this client targets. The client stays
+/// compatible with 1.0.0 devices too — there is no version handshake; all
+/// version differences are handled by behavior (write-only password, 413/500
+/// too-large, optional info fields gating STRIP/DMX_EFFECT, a failed
+/// `GET /preset` meaning "no preset support"). Sync procedure:
+/// docs/DEVICE_CONFIG_PARITY.md.
+const String kSupportedContractVersion = '2.3.0';
 
 /// HTTP Basic credentials for devices with `hw.authEnabled` (§5.2).
 class DeviceCredentials {
@@ -89,6 +94,35 @@ class DeviceConfigClient {
     throw DeviceConfigException('Saved, but could not re-read config: $lastErr');
   }
 
+  /// `GET /preset` (contract 2.3.0 §5.6) → channel → value, ascending. Older
+  /// firmware answers 404, surfaced as a [DeviceConfigException].
+  Future<Map<int, int>> getPreset(String host, int port,
+      {DeviceCredentials? creds}) async {
+    return parseDmxPreset(await _getJson(host, port, '/preset', creds: creds));
+  }
+
+  /// `POST /preset` (§5.6): replaces the whole preset (`{}` clears it). Expects
+  /// `202`; a `400` carries the reason in `{"error": ...}`. The device applies
+  /// it on its next loop (live, no reboot), so wait briefly and re-`GET`.
+  Future<Map<int, int>> savePreset(
+    String host,
+    int port,
+    Map<int, int> preset, {
+    DeviceCredentials? creds,
+  }) async {
+    await _post(host, port, '/preset', jsonEncode(dmxPresetToJson(preset)),
+        creds: creds, expect: 202);
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    return getPreset(host, port, creds: creds);
+  }
+
+  /// `GET /dmx-input` (§5.3): the last Art-Net frame, for "capture as preset".
+  Future<DmxInput> getDmxInput(String host, int port,
+      {DeviceCredentials? creds}) async {
+    return DmxInput.fromJson(
+        await _getJson(host, port, '/dmx-input', creds: creds));
+  }
+
   /// `POST /reboot` (§5.3).
   Future<void> reboot(String host, int port, {DeviceCredentials? creds}) =>
       _post(host, port, '/reboot', '', creds: creds, expect: 200);
@@ -114,6 +148,12 @@ class DeviceConfigClient {
       if (resp.statusCode == 401) {
         await resp.drain<void>();
         throw const DeviceAuthException();
+      }
+      if (resp.statusCode == 403) {
+        // Contract 2.0 §4: Host-header validation (DNS-rebinding hardening).
+        await resp.drain<void>();
+        throw const DeviceConfigException(
+            'Device rejected the request host — use the device IP or <name>.local.');
       }
       if (resp.statusCode != 200) {
         await resp.drain<void>();
@@ -158,8 +198,18 @@ class DeviceConfigClient {
       final respBody =
           await resp.transform(utf8.decoder).join().timeout(timeout);
       if (code == 401) throw const DeviceAuthException();
-      if (code == 500 && respBody.contains('too large')) {
+      if (code == 403) {
+        throw const DeviceConfigException(
+            'Device rejected the request host — use the device IP or <name>.local.');
+      }
+      // 413 since contract 2.0; 500 + "too large" body on 1.x firmware.
+      if (path == '/config' &&
+          (code == 413 || (code == 500 && respBody.contains('too large')))) {
         throw const DeviceConfigException('Config update too large to save.');
+      }
+      if (code == 400) {
+        // POST /preset validation failure (§5.6): {"error": "<reason>"}.
+        throw DeviceConfigException(_errorText(respBody) ?? 'Invalid request');
       }
       if (code != expect) {
         throw DeviceConfigException('HTTP $code from $path');
@@ -171,5 +221,17 @@ class DeviceConfigClient {
     } finally {
       client.close(force: true);
     }
+  }
+
+  static String? _errorText(String body) {
+    try {
+      final decoded = jsonDecode(body);
+      if (decoded is Map && decoded['error'] is String) {
+        return decoded['error'] as String;
+      }
+    } on FormatException {
+      // Not JSON; fall through.
+    }
+    return null;
   }
 }

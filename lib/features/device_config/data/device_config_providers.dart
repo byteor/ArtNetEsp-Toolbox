@@ -27,6 +27,7 @@ class DeviceConfigState {
     this.creds,
     this.toastSeq = 0,
     this.toastMessage = '',
+    this.savedGeneration = 0,
   });
 
   final bool loading;
@@ -38,6 +39,10 @@ class DeviceConfigState {
   final DeviceCredentials? creds;
   final int toastSeq; // bumped each toast so the UI shows it once
   final String toastMessage;
+
+  /// Bumped on every successful load/save (not on status polls). The password
+  /// field is keyed off this so it re-mounts blank after each baseline change.
+  final int savedGeneration;
 
   bool get hasData => saved != null && draft != null;
   bool get needReboot => saved?.needReboot ?? false;
@@ -67,6 +72,7 @@ class DeviceConfigState {
     Object? creds = _keep,
     int? toastSeq,
     String? toastMessage,
+    int? savedGeneration,
   }) =>
       DeviceConfigState(
         loading: loading ?? this.loading,
@@ -79,6 +85,7 @@ class DeviceConfigState {
         creds: creds == _keep ? this.creds : creds as DeviceCredentials?,
         toastSeq: toastSeq ?? this.toastSeq,
         toastMessage: toastMessage ?? this.toastMessage,
+        savedGeneration: savedGeneration ?? this.savedGeneration,
       );
 }
 
@@ -113,7 +120,11 @@ class DeviceConfigController extends Notifier<DeviceConfigState> {
       final cfg =
           await _client.getConfig(target.host, target.port, creds: state.creds);
       state = state.copyWith(
-          loading: false, saved: cfg, draft: cfg, loadError: null);
+          loading: false,
+          saved: cfg,
+          draft: cfg,
+          loadError: null,
+          savedGeneration: state.savedGeneration + 1);
       _startPolling();
     } catch (e) {
       state = state.copyWith(loading: false, loadError: e.toString());
@@ -127,6 +138,18 @@ class DeviceConfigController extends Notifier<DeviceConfigState> {
   void setHost(String v) => _patch((d) => d.copyWith(host: v));
   void setUniverse(int v) => _patch((d) => d.copyWith(universe: v));
   void setHardware(HardwareConfig hw) => _patch((d) => d.copyWith(hw: hw));
+
+  /// Password field input (contract 2.0 §1). The fetched `hw.authPass` is never
+  /// shown to the user; empty input means "keep the current password", which is
+  /// implemented by round-tripping the fetched value verbatim — a 2.0 device
+  /// returns "" (redacted) and reads "" back as "unchanged"; a 1.x device
+  /// returns the real password and re-stores it identically. A non-empty input
+  /// replaces the password. Never substitute a placeholder here.
+  void setAuthPassInput(String v) {
+    final savedPass = state.saved?.hw.authPass ?? '';
+    _patch((d) =>
+        d.copyWith(hw: d.hw.copyWith(authPass: v.isEmpty ? savedPass : v)));
+  }
 
   void setDevice(int index, DmxDevice device) => _patch((d) {
         if (index < 0 || index >= d.dmx.length) return d;
@@ -162,10 +185,34 @@ class DeviceConfigController extends Notifier<DeviceConfigState> {
       ConfigSection.devices => draft.devicesPayload(),
       ConfigSection.system => draft.hwPayload(),
     };
+    final oldAuthPass = state.saved?.hw.authPass ?? '';
     state = state.copyWith(busy: true);
     try {
       final fresh = await _attemptWithAuth((creds) => _client
           .postConfigSection(target.host, target.port, payload, creds: creds));
+      // Contract 2.0 §1: a newly typed device password can never be read back,
+      // so adopt it as the working Basic-auth credentials right away.
+      DeviceCredentials? adopted;
+      if (section == ConfigSection.system &&
+          draft.hw.authEnabled &&
+          draft.hw.authPass.isNotEmpty &&
+          draft.hw.authPass != oldAuthPass) {
+        adopted = DeviceCredentials(draft.hw.authUser, draft.hw.authPass);
+        ref.read(deviceCredentialStoreProvider).remember(target.host, adopted);
+      }
+      // Contract 2.0 §3: the device may sanitize invalid GPIO pins without an
+      // error; compare what came back against what was posted so the user
+      // learns their input was adjusted. hw.authPass is excluded — a 2.0
+      // device always returns it redacted.
+      final freshSection = switch (section) {
+        ConfigSection.general => fresh.generalPayload(),
+        ConfigSection.devices => fresh.devicesPayload(),
+        ConfigSection.system => fresh.hwPayload(),
+      };
+      final adjusted = jsonEncode(_comparable(payload)) !=
+          jsonEncode(_comparable(freshSection));
+      final base = fresh.needReboot ? 'Saved — reboot required' : 'Saved';
+      final message = adjusted ? '$base (device adjusted some values)' : base;
       final mergedDraft = draft.copyWith(
         host: section == ConfigSection.general ? fresh.host : draft.host,
         universe:
@@ -180,8 +227,10 @@ class DeviceConfigController extends Notifier<DeviceConfigState> {
         busy: false,
         saved: fresh,
         draft: mergedDraft,
+        creds: adopted ?? state.creds,
         toastSeq: state.toastSeq + 1,
-        toastMessage: fresh.needReboot ? 'Saved — reboot required' : 'Saved',
+        toastMessage: message,
+        savedGeneration: state.savedGeneration + 1,
       );
     } on DeviceAuthException {
       _failAuth();
@@ -215,6 +264,24 @@ class DeviceConfigController extends Notifier<DeviceConfigState> {
     }
   }
 
+  /// Runs a mutating call on behalf of a sibling controller for this device
+  /// (e.g. the default-preset editor), sharing the working credentials and
+  /// the 401 retry chain. If every credential is rejected the credentials
+  /// prompt is shown and the [DeviceAuthException] is rethrown.
+  Future<T> runAuthenticated<T>(
+      Future<T> Function(DeviceCredentials?) action) async {
+    try {
+      return await _attemptWithAuth(action);
+    } on DeviceAuthException {
+      _failAuth();
+      rethrow;
+    }
+  }
+
+  /// Shows a transient message on the config screen.
+  void showToast(String message) => state = state.copyWith(
+      toastSeq: state.toastSeq + 1, toastMessage: message);
+
   /// Runs a mutating [action], retrying with each available credential when the
   /// device answers `401`: the current creds, then those remembered for this
   /// host, then the app-wide default (§5.2). On the first success the working
@@ -246,6 +313,17 @@ class DeviceConfigController extends Notifier<DeviceConfigState> {
       }
     }
     throw lastAuth;
+  }
+
+  /// Strips `hw.authPass` before comparing posted vs. re-read payloads: a 2.0
+  /// device always redacts it, so it can never be compared meaningfully.
+  static Map<String, dynamic> _comparable(Map<String, dynamic> payload) {
+    final hw = payload['hw'];
+    if (hw is! Map) return payload;
+    return {
+      ...payload,
+      'hw': Map<String, dynamic>.from(hw)..remove('authPass'),
+    };
   }
 
   static String _credsKey(DeviceCredentials? c) =>

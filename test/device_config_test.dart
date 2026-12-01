@@ -5,6 +5,7 @@ import 'package:artnet_app/features/device_config/data/device_config_client.dart
 import 'package:artnet_app/features/device_config/data/device_config_providers.dart';
 import 'package:artnet_app/features/device_config/data/device_credentials_store.dart';
 import 'package:artnet_app/features/device_config/domain/device_config_model.dart';
+import 'package:artnet_app/features/device_config/domain/gpio_rules.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -51,6 +52,26 @@ Future<void> _until(bool Function() cond,
 }
 
 void main() {
+  group('GPIO pin rules (2.0 §3)', () {
+    test('ESP8266 allows 0–5 and 12–16, rejects flash pins 6–11 and >16', () {
+      expect(isValidGpioPin('ESP8266', 0), isTrue);
+      expect(isValidGpioPin('ESP8266', 5), isTrue);
+      expect(isValidGpioPin('ESP8266', 12), isTrue);
+      expect(isValidGpioPin('ESP8266', 16), isTrue);
+      expect(isValidGpioPin('ESP8266', 6), isFalse);
+      expect(isValidGpioPin('ESP8266', 11), isFalse);
+      expect(isValidGpioPin('ESP8266', 17), isFalse);
+    });
+
+    test('ESP32 family allows 0–48, rejects >48 and negatives', () {
+      expect(isValidGpioPin('ESP32', 0), isTrue);
+      expect(isValidGpioPin('ESP32', 48), isTrue);
+      expect(isValidGpioPin('ESP32-S3', 49), isFalse);
+      expect(isValidGpioPin('ESP32', -1), isFalse);
+      expect(isValidGpioPin('', 48), isTrue); // unknown chip → permissive ESP32 rules
+    });
+  });
+
   group('DmxType wire mapping (§6.4)', () {
     test('canonical, RELAY alias, and unknown → disabled', () {
       expect(DmxType.fromWire('DIMMER'), DmxType.dimmer);
@@ -101,6 +122,14 @@ void main() {
       expect(cfg.dmx, isEmpty);
       expect(cfg.hw.authEnabled, isFalse);
       expect(cfg.needReboot, isFalse);
+    });
+
+    test('dmx_dropped_writes parses when present, null when absent (2.0 §5)', () {
+      final present = DeviceRuntimeInfo.fromJson({'dmx_dropped_writes': 7});
+      expect(present.droppedWrites, 7);
+      // Absent on 1.x firmware and DMX-less boards → "not reported", not 0.
+      final absent = DeviceRuntimeInfo.fromJson({});
+      expect(absent.droppedWrites, isNull);
     });
   });
 
@@ -166,6 +195,39 @@ void main() {
         () => client.postConfigSection(host, port, {'universe': 1}),
         throwsA(isA<DeviceConfigException>().having(
             (e) => e.message, 'message', contains('too large'))),
+      );
+    });
+
+    test('413 (contract 2.0) surfaces the too-large message', () async {
+      await start((req) async {
+        req.response.statusCode = 413;
+        req.response.write('{"error":"update too large"}');
+        await req.response.close();
+      });
+      final client = DeviceConfigClient();
+      expect(
+        () => client.postConfigSection(host, port, {'universe': 1}),
+        throwsA(isA<DeviceConfigException>().having(
+            (e) => e.message, 'message', contains('too large'))),
+      );
+    });
+
+    test('403 unrecognized-Host is a distinct error on GET and POST', () async {
+      await start((req) async {
+        req.response.statusCode = 403;
+        req.response.write('Forbidden: unrecognized Host header');
+        await req.response.close();
+      });
+      final client = DeviceConfigClient();
+      await expectLater(
+        () => client.getConfig(host, port),
+        throwsA(isA<DeviceConfigException>().having((e) => e.message,
+            'message', contains('rejected the request host'))),
+      );
+      await expectLater(
+        () => client.postConfigSection(host, port, {'universe': 1}),
+        throwsA(isA<DeviceConfigException>().having((e) => e.message,
+            'message', contains('rejected the request host'))),
       );
     });
   });
@@ -315,6 +377,161 @@ void main() {
       expect(container.read(deviceConfigControllerProvider(target)).needsAuth,
           isFalse);
     });
+
+    test('password input: empty keeps the fetched value, typed replaces it (2.0 §1)',
+        () async {
+      final sample = _sampleConfig();
+      (sample['hw'] as Map<String, dynamic>)
+        ..['authEnabled'] = true
+        ..['authUser'] = 'admin'
+        ..['authPass'] = 'stored-pw'; // a 1.x device returns the real password
+      final fake = _FakeClient(DeviceFullConfig.fromJson(sample));
+      final container = containerWith(fake, _FakeStore());
+      final ctrl =
+          container.read(deviceConfigControllerProvider(target).notifier);
+      await _until(
+          () => container.read(deviceConfigControllerProvider(target)).hasData);
+      DeviceConfigState read() =>
+          container.read(deviceConfigControllerProvider(target));
+
+      ctrl.setAuthPassInput('');
+      expect(read().draft!.hw.authPass, 'stored-pw'); // round-trip, not cleared
+      expect(read().isDirty(ConfigSection.system), isFalse);
+
+      ctrl.setAuthPassInput('new-pw');
+      expect(read().draft!.hw.authPass, 'new-pw');
+      expect(read().isDirty(ConfigSection.system), isTrue);
+
+      ctrl.setAuthPassInput(''); // user erased their typing → back to "unchanged"
+      expect(read().draft!.hw.authPass, 'stored-pw');
+      expect(read().isDirty(ConfigSection.system), isFalse);
+    });
+
+    test('savedGeneration bumps on load and on save success', () async {
+      final fake = _FakeClient(DeviceFullConfig.fromJson(_sampleConfig()));
+      final container = containerWith(fake, _FakeStore());
+      final ctrl =
+          container.read(deviceConfigControllerProvider(target).notifier);
+      await _until(
+          () => container.read(deviceConfigControllerProvider(target)).hasData);
+      DeviceConfigState read() =>
+          container.read(deviceConfigControllerProvider(target));
+
+      expect(read().savedGeneration, 1); // initial load
+      ctrl.setHost('X');
+      await ctrl.saveSection(ConfigSection.general);
+      expect(read().savedGeneration, 2); // save success
+    });
+
+    test('a newly typed password is adopted as working creds (2.0 §1, scenario 3)',
+        () async {
+      final sample = _sampleConfig();
+      (sample['hw'] as Map<String, dynamic>)
+        ..['authEnabled'] = true
+        ..['authUser'] = 'admin'
+        ..['authPass'] = ''; // 2.0 GET redacts the password
+      final fake = _PasswordChangeClient(DeviceFullConfig.fromJson(sample),
+          user: 'admin', devicePass: 'old-pw');
+      final store = _FakeStore(
+          hosts: {target.host: const DeviceCredentials('admin', 'old-pw')});
+      final container = containerWith(fake, store);
+      final ctrl =
+          container.read(deviceConfigControllerProvider(target).notifier);
+      await _until(
+          () => container.read(deviceConfigControllerProvider(target)).hasData);
+      DeviceConfigState read() =>
+          container.read(deviceConfigControllerProvider(target));
+
+      ctrl.setAuthPassInput('new-pw');
+      await ctrl.saveSection(ConfigSection.system);
+
+      expect(read().needsAuth, isFalse);
+      expect(fake.devicePass, 'new-pw'); // the device stored the new password
+      expect(read().creds?.pass, 'new-pw'); // the client adopted it locally
+      expect(store.remembered[target.host]?.pass, 'new-pw'); // and remembered it
+
+      // The next mutating call must authenticate with the new password.
+      ctrl.setHardware(read().draft!.hw.copyWith(ledPin: 4));
+      await ctrl.saveSection(ConfigSection.system);
+      expect(read().needsAuth, isFalse);
+    });
+
+    test('saving hw without touching the password keeps it working (scenario 2)',
+        () async {
+      final sample = _sampleConfig();
+      (sample['hw'] as Map<String, dynamic>)
+        ..['authEnabled'] = true
+        ..['authUser'] = 'admin'
+        ..['authPass'] = '';
+      final fake = _PasswordChangeClient(DeviceFullConfig.fromJson(sample),
+          user: 'admin', devicePass: 'old-pw');
+      final store = _FakeStore(
+          hosts: {target.host: const DeviceCredentials('admin', 'old-pw')});
+      final container = containerWith(fake, store);
+      final ctrl =
+          container.read(deviceConfigControllerProvider(target).notifier);
+      await _until(
+          () => container.read(deviceConfigControllerProvider(target)).hasData);
+      DeviceConfigState read() =>
+          container.read(deviceConfigControllerProvider(target));
+
+      ctrl.setHardware(read().draft!.hw.copyWith(ledPin: 4));
+      await ctrl.saveSection(ConfigSection.system);
+
+      expect((fake.lastPayload?['hw'] as Map?)?['authPass'], ''); // "" = keep
+      expect(fake.devicePass, 'old-pw'); // preserved on the device
+      expect(read().creds?.pass, 'old-pw'); // unchanged locally
+
+      // A follow-up save still authenticates with the untouched password.
+      ctrl.setHardware(read().draft!.hw.copyWith(ledPin: 5));
+      await ctrl.saveSection(ConfigSection.system);
+      expect(read().needsAuth, isFalse);
+    });
+
+    test('GPIO sanitization by the device is surfaced after re-read (2.0 §3)',
+        () async {
+      final fake = _SanitizingClient(DeviceFullConfig.fromJson(_sampleConfig()));
+      final container = containerWith(fake, _FakeStore());
+      final ctrl =
+          container.read(deviceConfigControllerProvider(target).notifier);
+      await _until(
+          () => container.read(deviceConfigControllerProvider(target)).hasData);
+      DeviceConfigState read() =>
+          container.read(deviceConfigControllerProvider(target));
+
+      ctrl.setDevice(0, read().draft!.dmx[0].copyWith(pin: 99)); // invalid pin
+      await ctrl.saveSection(ConfigSection.devices);
+
+      final s = read();
+      expect(s.saved!.dmx[0].type, DmxType.disabled); // device truth is shown
+      expect(s.draft!.dmx[0].type, DmxType.disabled);
+      expect(s.toastMessage, contains('device adjusted'));
+    });
+
+    test('a password change does not report a false adjustment', () async {
+      // 2.0 re-reads always redact authPass, so the adjusted-check must ignore
+      // that key or every password change would look like a rejection.
+      final sample = _sampleConfig();
+      (sample['hw'] as Map<String, dynamic>)
+        ..['authEnabled'] = true
+        ..['authUser'] = 'admin'
+        ..['authPass'] = '';
+      final fake = _PasswordChangeClient(DeviceFullConfig.fromJson(sample),
+          user: 'admin', devicePass: 'old-pw');
+      final store = _FakeStore(
+          hosts: {target.host: const DeviceCredentials('admin', 'old-pw')});
+      final container = containerWith(fake, store);
+      final ctrl =
+          container.read(deviceConfigControllerProvider(target).notifier);
+      await _until(
+          () => container.read(deviceConfigControllerProvider(target)).hasData);
+      DeviceConfigState read() =>
+          container.read(deviceConfigControllerProvider(target));
+
+      ctrl.setAuthPassInput('typed-pw');
+      await ctrl.saveSection(ConfigSection.system);
+      expect(read().toastMessage, isNot(contains('adjusted')));
+    });
   });
 
   group('SecureDeviceCredentialStore', () {
@@ -447,6 +664,84 @@ class _FakeClient extends DeviceConfigClient {
       universe: payload['universe'] as int? ?? _config.universe,
       needReboot: true, // simulate a change that requires reboot
     );
+    return _config;
+  }
+}
+
+/// Simulates a contract-2.0 device with auth enabled: GET redacts
+/// `hw.authPass` to "", POST requires Basic creds matching [devicePass], an
+/// empty posted `authPass` means "keep", non-empty replaces the stored one.
+class _PasswordChangeClient extends DeviceConfigClient {
+  _PasswordChangeClient(this._config,
+      {required this.user, required this.devicePass});
+
+  DeviceFullConfig _config;
+  final String user;
+  String devicePass;
+  Map<String, dynamic>? lastPayload;
+
+  DeviceFullConfig get _redacted =>
+      _config.copyWith(hw: _config.hw.copyWith(authPass: ''));
+
+  @override
+  Future<DeviceFullConfig> getConfig(String host, int port,
+          {DeviceCredentials? creds}) async =>
+      _redacted;
+
+  @override
+  Future<DeviceStatus> getStatus(String host, int port,
+          {DeviceCredentials? creds}) async =>
+      DeviceStatus(info: _config.info, needReboot: _config.needReboot);
+
+  @override
+  Future<DeviceFullConfig> postConfigSection(
+      String host, int port, Map<String, dynamic> payload,
+      {DeviceCredentials? creds}) async {
+    if (creds == null || creds.user != user || creds.pass != devicePass) {
+      throw const DeviceAuthException();
+    }
+    lastPayload = payload;
+    final hw = payload['hw'];
+    if (hw is Map<String, dynamic>) {
+      final posted = hw['authPass'] as String? ?? '';
+      if (posted.isNotEmpty) devicePass = posted; // 2.0: "" = unchanged
+      _config = _config.copyWith(
+          hw: HardwareConfig.fromJson(hw).copyWith(authPass: devicePass));
+    }
+    return _redacted;
+  }
+}
+
+/// Simulates contract-2.0 GPIO sanitization (§3): a posted dmx entry with
+/// pin > 48 comes back with type DISABLED; everything else applies as-is.
+class _SanitizingClient extends DeviceConfigClient {
+  _SanitizingClient(this._config);
+
+  DeviceFullConfig _config;
+
+  @override
+  Future<DeviceFullConfig> getConfig(String host, int port,
+          {DeviceCredentials? creds}) async =>
+      _config;
+
+  @override
+  Future<DeviceStatus> getStatus(String host, int port,
+          {DeviceCredentials? creds}) async =>
+      DeviceStatus(info: _config.info, needReboot: _config.needReboot);
+
+  @override
+  Future<DeviceFullConfig> postConfigSection(
+      String host, int port, Map<String, dynamic> payload,
+      {DeviceCredentials? creds}) async {
+    final dmx = payload['dmx'];
+    if (dmx is List) {
+      final applied = dmx
+          .whereType<Map>()
+          .map((e) => DmxDevice.fromJson(e.cast<String, dynamic>()))
+          .map((d) => d.pin > 48 ? d.copyWith(type: DmxType.disabled) : d)
+          .toList();
+      _config = _config.copyWith(dmx: applied);
+    }
     return _config;
   }
 }
