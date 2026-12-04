@@ -192,7 +192,11 @@ class DeviceConfigClient {
       if (creds != null) {
         req.headers.set(HttpHeaders.authorizationHeader, creds.headerValue);
       }
-      if (body.isNotEmpty) req.write(body);
+      // Explicit Content-Length: without it dart:io sends a chunked body,
+      // which the ESP8266 web server answers with a TCP reset.
+      final bytes = utf8.encode(body);
+      req.contentLength = bytes.length;
+      if (bytes.isNotEmpty) req.add(bytes);
       final resp = await req.close().timeout(timeout);
       final code = resp.statusCode;
       final respBody =

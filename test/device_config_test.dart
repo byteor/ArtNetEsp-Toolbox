@@ -171,6 +171,41 @@ void main() {
       expect(result.host, 'RENAMED');
     });
 
+    // ESP8266 firmware resets the connection on chunked request bodies, so
+    // every POST must carry an explicit Content-Length (incl. non-ASCII text).
+    test('POST bodies use Content-Length, never chunked encoding', () async {
+      final seen = <String, (int, bool, int)>{};
+      await start((req) async {
+        final bytes = await req.fold<List<int>>([], (a, b) => a..addAll(b));
+        if (req.method == 'POST') {
+          seen[req.uri.path] = (
+            req.headers.contentLength,
+            req.headers.chunkedTransferEncoding,
+            bytes.length,
+          );
+        }
+        if (req.method == 'GET') {
+          req.response.statusCode = 200;
+          req.response.write(req.uri.path == '/preset'
+              ? '{}'
+              : jsonEncode(_sampleConfig(host: 'x')));
+        } else {
+          req.response.statusCode = req.uri.path == '/reboot' ? 200 : 202;
+          req.response.write('{"status":"pending"}');
+        }
+        await req.response.close();
+      });
+      final client = DeviceConfigClient();
+      await client.postConfigSection(host, port, {'host': 'Ñode-é'});
+      await client.savePreset(host, port, {});
+      await client.reboot(host, port);
+
+      final cfg = utf8.encode(jsonEncode({'host': 'Ñode-é'})).length;
+      expect(seen['/config'], (cfg, false, cfg));
+      expect(seen['/preset'], (2, false, 2));
+      expect(seen['/reboot'], (0, false, 0));
+    });
+
     test('401 on POST surfaces DeviceAuthException', () async {
       await start((req) async {
         req.response.statusCode = 401;
